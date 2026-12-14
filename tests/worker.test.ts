@@ -1,0 +1,193 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { buildScenario } from "../scripts/send_mock_event.mjs";
+import {
+  isValidDiscordWebhookUrl,
+  isValidTelegramConfig,
+} from "../src/handler.ts";
+import { handleRequest } from "../src/index.ts";
+import { generateSigningSecret, signEvent } from "../src/security.ts";
+import { MemoryFeedStore } from "../src/store.ts";
+import type { Env } from "../src/types.ts";
+
+test("Worker handles /healthz, full 6-structure scenario, dedupe, 409, 401, and /ledger auth", async () => {
+  const secret = generateSigningSecret();
+  const store = new MemoryFeedStore();
+  const now = 1_795_000_000;
+  const env: Env = {
+    ALPHAALGO_SIGNING_SECRET: secret,
+    LEDGER_READ_TOKEN: "test-read-token-xyz",
+  };
+
+  // 1. Health check
+  const healthResp = await handleRequest(
+    new Request("https://receiver.example/healthz"),
+    env,
+    undefined,
+    { store, nowSec: () => now },
+  );
+  assert.equal(healthResp.status, 200);
+  const health = (await healthResp.json()) as Record<string, unknown>;
+  assert.equal(health.execution, "disabled");
+  assert.equal(health.schema_version, 3);
+
+  // 2. Full demo scenario replay (all 6 instrument kinds + edge cases)
+  const steps = buildScenario("full_demo", now, "w1");
+  assert.ok(steps.length >= 20);
+
+  let handlerInvocations = 0;
+  for (const step of steps) {
+    const raw = new TextEncoder().encode(JSON.stringify(step.event));
+    const sigHeaders = await signEvent(step.event.event_id, now, raw, secret);
+    const wire = step.tamperBody
+      ? new Uint8Array([...raw, 0x20])
+      : raw;
+    const req = new Request("https://receiver.example/events", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...sigHeaders,
+      },
+      body: wire,
+    });
+    const resp = await handleRequest(req, env, undefined, {
+      store,
+      nowSec: () => now,
+      onEvent: async () => {
+        handlerInvocations++;
+      },
+    });
+    assert.equal(
+      resp.status,
+      step.expectedStatus,
+      `Step "${step.label}" expected ${step.expectedStatus}, got ${resp.status}`,
+    );
+  }
+
+  // Exact duplicate retry must NOT re-invoke onEvent, nor 409/401
+  assert.equal(handlerInvocations, steps.length - 3);
+
+  // 3. /ledger requires valid Bearer token
+  const noAuth = await handleRequest(
+    new Request("https://receiver.example/ledger"),
+    env,
+    undefined,
+    { store, nowSec: () => now },
+  );
+  assert.equal(noAuth.status, 401);
+
+  const disabledResp = await handleRequest(
+    new Request("https://receiver.example/ledger"),
+    { ALPHAALGO_SIGNING_SECRET: secret },
+    undefined,
+    { store, nowSec: () => now },
+  );
+  assert.equal(disabledResp.status, 404);
+
+  const ledgerResp = await handleRequest(
+    new Request("https://receiver.example/ledger", {
+      headers: { Authorization: "Bearer test-read-token-xyz" },
+    }),
+    env,
+    undefined,
+    { store, nowSec: () => now },
+  );
+  assert.equal(ledgerResp.status, 200);
+  const ledger = (await ledgerResp.json()) as {
+    summary: Record<string, number>;
+    positions: Array<{
+      trade_ref: string;
+      status: string;
+      instrument_kind: string;
+      leg_count: number;
+      occ_legs_valid: boolean;
+      expired_at_receipt: boolean;
+      instrument_complete: boolean;
+    }>;
+  };
+
+  const byRef = new Map(ledger.positions.map((p) => [p.trade_ref, p]));
+  assert.equal(byRef.get("DEMO-EQ-w1")?.status, "CLOSED");
+  assert.equal(byRef.get("DEMO-SPX-w1")?.instrument_kind, "vertical_credit_spread");
+  assert.equal(byRef.get("DEMO-PDS-w1")?.instrument_kind, "vertical_debit_spread");
+  assert.equal(byRef.get("DEMO-IBF-w1")?.instrument_kind, "iron_butterfly");
+  assert.equal(byRef.get("DEMO-REVIBF-w1")?.instrument_kind, "reverse_iron_butterfly");
+  assert.equal(byRef.get("DEMO-IC-w1")?.instrument_kind, "iron_condor");
+  assert.equal(byRef.get("DEMO-EQ-w1-ooo")?.status, "OPEN");
+  assert.equal(byRef.get("DEMO-STALE-w1")?.expired_at_receipt, true);
+  assert.equal(byRef.get("DEMO-INC-w1")?.instrument_complete, false);
+
+  assert.equal(ledger.summary.stale_revisions_ignored, 1);
+  assert.equal(ledger.summary.non_fill_events, 1);
+  assert.equal(ledger.summary.incomplete_instrument_events, 1);
+  assert.equal(ledger.summary.expired_entry_events, 1);
+});
+
+test("all 6 JSON examples in docs/SCHEMA_V3.md verify and apply cleanly", async () => {
+  const secret = generateSigningSecret();
+  const store = new MemoryFeedStore();
+  const now = 1_795_000_000;
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
+  const schemaPath = path.resolve(thisDir, "../docs/SCHEMA_V3.md");
+  const md = fs.readFileSync(schemaPath, "utf8");
+  const blocks = [...md.matchAll(/```json\n([\s\S]*?)\n```/g)].map((m) => m[1]!);
+  assert.equal(blocks.length, 6);
+
+  const kinds = new Set<string>();
+  for (const rawJson of blocks) {
+    const ev = JSON.parse(rawJson) as { event_id: string; instrument: { kind: string } };
+    kinds.add(ev.instrument.kind);
+    const raw = new TextEncoder().encode(rawJson);
+    const sigHeaders = await signEvent(ev.event_id, now, raw, secret);
+    const resp = await handleRequest(
+      new Request("https://receiver.example/events", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...sigHeaders },
+        body: raw,
+      }),
+      { ALPHAALGO_SIGNING_SECRET: secret },
+      undefined,
+      { store, nowSec: () => now, onEvent: async () => {} },
+    );
+    assert.equal(resp.status, 200);
+    const body = (await resp.json()) as { accepted: boolean; warnings: string[] };
+    assert.equal(body.accepted, true);
+    assert.equal(body.warnings.includes("occ_leg_mismatch"), false);
+  }
+
+  assert.deepEqual(
+    kinds,
+    new Set([
+      "single_option",
+      "vertical_credit_spread",
+      "vertical_debit_spread",
+      "iron_butterfly",
+      "reverse_iron_butterfly",
+      "iron_condor",
+    ]),
+  );
+  assert.equal((await store.listPositions()).length, 6);
+});
+
+test("handler sink config validators enforce strict HTTPS Discord and Telegram formats", () => {
+  assert.equal(
+    isValidDiscordWebhookUrl("https://discord.com/api/webhooks/12345/secret"),
+    true,
+  );
+  assert.equal(
+    isValidDiscordWebhookUrl("http://discord.com/api/webhooks/12345/secret"),
+    false,
+  );
+  assert.equal(
+    isValidDiscordWebhookUrl("https://evil.example/api/webhooks/12345/secret"),
+    false,
+  );
+  assert.equal(
+    isValidTelegramConfig("123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234", "-1001234567890"),
+    true,
+  );
+  assert.equal(isValidTelegramConfig("not-a-token", "-100123"), false);
+});

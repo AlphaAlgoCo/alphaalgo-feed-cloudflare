@@ -1,0 +1,15 @@
+# Copy to `.dev.vars` for local `npx wrangler dev` testing (never commit `.dev.vars`).
+# For production, set via `npx wrangler secret put ALPHAALGO_SIGNING_SECRET`.
+
+# Required: One-time whsec_... signing secret from your AlphaAlgo Developer Feed portal.
+# Comma-separated secrets are supported for zero-downtime key rotation.
+ALPHAALGO_SIGNING_SECRET="whsec_REPLACE_WITH_BASE64_SECRET_AT_LEAST_32_BYTES"
+
+# Optional: Bearer token to enable read-only `GET /ledger` inspection.
+# Leave unset to keep `GET /ledger` disabled (fail-closed by default).
+# LEDGER_READ_TOKEN="replace-with-random-32-char-token"
+
+# Optional: Read-only chat notification sinks (run asynchronously via ctx.waitUntil).
+# DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/..."
+# TELEGRAM_BOT_TOKEN="123456789:ABC..."
+# TELEGRAM_CHAT_ID="-1001234567890"

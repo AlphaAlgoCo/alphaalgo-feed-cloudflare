@@ -1,0 +1,24 @@
+{
+  "name": "alphaalgo-feed-cloudflare",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Serverless TypeScript Cloudflare Workers receiver + Paper/Dry-Run State Machine for the AlphaAlgo Signed Developer Webhook Feed (schema v3). Research & telemetry only.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply alphaalgo-feed-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply alphaalgo-feed-db --remote",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250529.0",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.17.0"
+  }
+}

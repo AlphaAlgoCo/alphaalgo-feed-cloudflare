@@ -1,0 +1,13 @@
+name = "alphaalgo-feed-receiver"
+main = "src/index.ts"
+compatibility_date = "2025-05-01"
+
+# Free-tier Cloudflare D1 database for durable event_id deduplication
+# and the built-in Paper / Dry-Run Lifecycle State Machine.
+# Run `npx wrangler d1 create alphaalgo-feed-db` and replace database_id below,
+# or use the "Deploy to Cloudflare" button to provision it automatically.
+[[d1_databases]]
+binding = "DB"
+database_name = "alphaalgo-feed-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
