@@ -212,6 +212,7 @@ export interface LedgerSummary {
   incomplete_instrument_events: number;
   expired_entry_events: number;
   occ_mismatch_events: number;
+  qty_mismatch_events: number;
 }
 
 export interface Env {

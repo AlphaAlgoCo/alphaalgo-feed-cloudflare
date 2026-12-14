@@ -70,7 +70,7 @@ export function validateInstrumentLegs(
   const errors: string[] = [];
   const parsedLegs: ParsedOccSymbol[] = [];
 
-  if (!instrument || typeof instrument !== "object") {
+  if (!instrument || typeof instrument !== "object" || Array.isArray(instrument)) {
     return { valid: false, parsedLegs, errors: ["missing_instrument"] };
   }
 
@@ -85,7 +85,11 @@ export function validateInstrumentLegs(
         `leg_count_mismatch:expected_${expectedRoles.length}_got_${legs.length}`,
       );
     }
-    const seenRoles = new Set(legs.map((l) => l.role));
+    const seenRoles = new Set(
+      legs
+        .filter((l) => l !== null && typeof l === "object" && !Array.isArray(l))
+        .map((l) => l.role),
+    );
     for (const role of expectedRoles) {
       if (!seenRoles.has(role)) {
         errors.push(`missing_leg_role:${role}`);
@@ -99,7 +103,11 @@ export function validateInstrumentLegs(
   }
 
   for (let i = 0; i < legs.length; i++) {
-    const leg = legs[i]!;
+    const leg = legs[i];
+    if (!leg || typeof leg !== "object" || Array.isArray(leg)) {
+      errors.push(`leg_${i}_not_object`);
+      continue;
+    }
     const parsed = parseOccSymbol(leg.option_symbol);
     if (!parsed) {
       errors.push(`leg_${i}_invalid_occ:${String(leg.option_symbol)}`);

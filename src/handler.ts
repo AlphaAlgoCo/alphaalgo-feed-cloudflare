@@ -16,11 +16,16 @@ import { formatEventSummary } from "./paper_ledger.ts";
 import type { Env, FeedEventV3, LedgerApplyResult } from "./types.ts";
 
 const DISCORD_HOSTS = new Set(["discord.com", "discordapp.com"]);
+const DISCORD_WEBHOOK_PATH_RE = /^\/api\/webhooks\/\d+\/[A-Za-z0-9._-]+$/;
 const TELEGRAM_TOKEN_RE = /^\d+:[A-Za-z0-9_-]{20,}$/;
 const TELEGRAM_CHAT_ID_RE = /^(?:-?\d+|@[A-Za-z0-9_]{5,})$/;
+const OUTBOUND_TIMEOUT_MS = 8000;
+const DISCORD_MAX_CHARS = 1950;
+const TELEGRAM_MAX_CHARS = 4000;
 
-function sanitizeLine(text: string): string {
-  return text.replace(/`/g, "'").replace(/[\r\n]+/g, " ");
+function sanitizeLine(text: string, maxChars: number): string {
+  const clean = text.replace(/`/g, "'").replace(/[\r\n]+/g, " ");
+  return clean.length > maxChars ? `${clean.slice(0, maxChars - 3)}...` : clean;
 }
 
 export function isValidDiscordWebhookUrl(rawUrl: string): boolean {
@@ -31,7 +36,7 @@ export function isValidDiscordWebhookUrl(rawUrl: string): boolean {
       DISCORD_HOSTS.has(parsed.hostname.toLowerCase()) &&
       !parsed.username &&
       !parsed.password &&
-      parsed.pathname.startsWith("/api/webhooks/")
+      DISCORD_WEBHOOK_PATH_RE.test(parsed.pathname)
     );
   } catch {
     return false;
@@ -57,12 +62,14 @@ async function forwardDiscord(
   try {
     const resp = await fetch(webhookUrl, {
       method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
       headers: {
         "Content-Type": "application/json",
         "User-Agent": "alphaalgo-feed-cloudflare/1.0",
       },
       body: JSON.stringify({
-        content: `\`${sanitizeLine(summary)}\``,
+        content: `\`${sanitizeLine(summary, DISCORD_MAX_CHARS)}\``,
         allowed_mentions: { parse: [] },
       }),
     });
@@ -89,13 +96,15 @@ async function forwardTelegram(
     const url = `https://api.telegram.org/bot${botToken.trim()}/sendMessage`;
     const resp = await fetch(url, {
       method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
       headers: {
         "Content-Type": "application/json",
         "User-Agent": "alphaalgo-feed-cloudflare/1.0",
       },
       body: JSON.stringify({
         chat_id: chatId.trim(),
-        text: sanitizeLine(summary),
+        text: sanitizeLine(summary, TELEGRAM_MAX_CHARS),
         disable_web_page_preview: true,
       }),
     });

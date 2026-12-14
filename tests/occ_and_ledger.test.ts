@@ -59,6 +59,25 @@ test("validateInstrumentLegs validates all 6 instrument kinds and catches OCC dr
   const badTopReport = validateInstrumentLegs(badTop.instrument, badTop.option_symbol);
   assert.equal(badTopReport.valid, false);
   assert.ok(badTopReport.errors.includes("multileg_top_level_option_symbol_must_be_null"));
+
+  // Catch malformed leg entries (null / primitive) and array instrument without throwing TypeError
+  const malformedInst = {
+    descriptor_version: 1,
+    kind: "vertical_credit_spread",
+    complete: true,
+    legs: [null, "bad-leg"],
+  } as unknown as FeedEventV3["instrument"];
+  const malformedReport = validateInstrumentLegs(malformedInst, null);
+  assert.equal(malformedReport.valid, false);
+  assert.ok(malformedReport.errors.includes("leg_0_not_object"));
+  assert.ok(malformedReport.errors.includes("leg_1_not_object"));
+
+  const arrayInstReport = validateInstrumentLegs(
+    [] as unknown as FeedEventV3["instrument"],
+    null,
+  );
+  assert.equal(arrayInstReport.valid, false);
+  assert.ok(arrayInstReport.errors.includes("missing_instrument"));
 });
 
 test("PaperLedger enforces trade_ref FSM, monotonic trade_revision, and 30s expires_at", async () => {
@@ -101,7 +120,16 @@ test("PaperLedger enforces trade_ref FSM, monotonic trade_revision, and 30s expi
   assert.equal(rp.action, "ignored_test_event");
   assert.equal((await store.listPositions()).length, 2);
 
+  // 6. Explicit negative remaining_quantity must trip quantity_conservation_mismatch
+  const negQty = buildMockEvent("equity_entry", now, "negqty") as FeedEventV3;
+  negQty.remaining_quantity = -1;
+  const rn = await applyEventToPaperLedger(store, negQty, now);
+  assert.equal(rn.action, "applied");
+  assert.equal(rn.position?.quantity_conserved, false);
+  assert.ok(rn.warnings.includes("quantity_conservation_mismatch"));
+
   const summary = await store.getSummary();
   assert.equal(summary.stale_revisions_ignored, 1);
   assert.equal(summary.expired_entry_events, 1);
+  assert.equal(summary.qty_mismatch_events, 1);
 });

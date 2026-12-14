@@ -3,15 +3,24 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { buildScenario } from "../scripts/send_mock_event.mjs";
+import { buildMockEvent, buildScenario } from "../scripts/send_mock_event.mjs";
 import {
   isValidDiscordWebhookUrl,
   isValidTelegramConfig,
 } from "../src/handler.ts";
 import { handleRequest } from "../src/index.ts";
 import { generateSigningSecret, signEvent } from "../src/security.ts";
-import { MemoryFeedStore } from "../src/store.ts";
-import type { Env } from "../src/types.ts";
+import {
+  type CommitEventOutcome,
+  type FeedStore,
+  MemoryFeedStore,
+  type ReceiptRecord,
+} from "../src/store.ts";
+import type {
+  Env,
+  PaperEventAudit,
+  PaperPosition,
+} from "../src/types.ts";
 
 test("Worker handles /healthz, full 6-structure scenario, dedupe, 409, 401, and /ledger auth", async () => {
   const secret = generateSigningSecret();
@@ -186,8 +195,194 @@ test("handler sink config validators enforce strict HTTPS Discord and Telegram f
     false,
   );
   assert.equal(
+    isValidDiscordWebhookUrl("https://discord.com/api/webhooks/"),
+    false,
+  );
+  assert.equal(
+    isValidDiscordWebhookUrl("https://discord.com/api/webhooks/notnumeric/token"),
+    false,
+  );
+  assert.equal(
     isValidTelegramConfig("123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234", "-1001234567890"),
     true,
   );
   assert.equal(isValidTelegramConfig("not-a-token", "-100123"), false);
+});
+
+test("Worker returns 503 on misconfigured signing secret and 400 on oversized Content-Length", async () => {
+  const store = new MemoryFeedStore();
+  const now = 1_795_000_000;
+  const ev = buildMockEvent("equity_entry", now, "cfg");
+  const raw = new TextEncoder().encode(JSON.stringify(ev));
+
+  // Misconfigured receiver secret (missing whsec_ prefix) -> 503 signing_secret_invalid
+  const badCfgResp = await handleRequest(
+    new Request("https://receiver.example/events", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Webhook-Id": ev.event_id,
+        "Webhook-Timestamp": String(now),
+        "Webhook-Signature": "v1,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      },
+      body: raw,
+    }),
+    { ALPHAALGO_SIGNING_SECRET: "not-a-valid-whsec-secret" },
+    undefined,
+    { store, nowSec: () => now },
+  );
+  assert.equal(badCfgResp.status, 503);
+  const badCfgBody = (await badCfgResp.json()) as { error: string };
+  assert.equal(badCfgBody.error, "signing_secret_invalid");
+
+  // Oversized Content-Length header rejected before reading body
+  const hugeResp = await handleRequest(
+    new Request("https://receiver.example/events", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": "999999",
+      },
+      body: raw,
+    }),
+    { ALPHAALGO_SIGNING_SECRET: generateSigningSecret() },
+    undefined,
+    { store, nowSec: () => now },
+  );
+  assert.equal(hugeResp.status, 400);
+  const hugeBody = (await hugeResp.json()) as { error: string };
+  assert.equal(hugeBody.error, "invalid_body_size");
+});
+
+test("Worker atomic commitEvent prevents receipt poisoning on transient D1 failure and handles concurrent duplicate race", async () => {
+  const secret = generateSigningSecret();
+  const now = 1_795_000_000;
+  const backing = new MemoryFeedStore();
+  let failNextCommit = true;
+  let forceRaceDuplicate = false;
+
+  const flakyStore: FeedStore = {
+    getReceiptSha256: (id) => backing.getReceiptSha256(id),
+    getPosition: (ref) => backing.getPosition(ref),
+    listPositions: () => backing.listPositions(),
+    getSummary: () => backing.getSummary(),
+    async commitEvent(
+      receipt: ReceiptRecord,
+      position: PaperPosition | null,
+      audit: PaperEventAudit,
+    ): Promise<CommitEventOutcome> {
+      if (failNextCommit) {
+        failNextCommit = false;
+        throw new Error("simulated transient D1 outage");
+      }
+      if (forceRaceDuplicate) {
+        forceRaceDuplicate = false;
+        return { status: "duplicate" };
+      }
+      return backing.commitEvent(receipt, position, audit);
+    },
+  };
+
+  const ev = buildMockEvent("equity_entry", now, "retry");
+  const raw = new TextEncoder().encode(JSON.stringify(ev));
+  const sigHeaders = await signEvent(ev.event_id, now, raw, secret);
+  let handled = 0;
+
+  // 1. First attempt fails during atomic commit -> 503, nothing persisted, onEvent not called
+  const resp1 = await handleRequest(
+    new Request("https://receiver.example/events", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...sigHeaders },
+      body: raw,
+    }),
+    { ALPHAALGO_SIGNING_SECRET: secret },
+    undefined,
+    {
+      store: flakyStore,
+      nowSec: () => now,
+      onEvent: async () => {
+        handled++;
+      },
+    },
+  );
+  assert.equal(resp1.status, 503);
+  assert.equal(handled, 0);
+  assert.equal(await backing.getReceiptSha256(ev.event_id), null);
+  assert.equal((await backing.listPositions()).length, 0);
+
+  // 2. Upstream retry succeeds cleanly -> 200 duplicate:false, position created, onEvent called once
+  const resp2 = await handleRequest(
+    new Request("https://receiver.example/events", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...sigHeaders },
+      body: raw,
+    }),
+    { ALPHAALGO_SIGNING_SECRET: secret },
+    undefined,
+    {
+      store: flakyStore,
+      nowSec: () => now,
+      onEvent: async () => {
+        handled++;
+      },
+    },
+  );
+  assert.equal(resp2.status, 200);
+  const body2 = (await resp2.json()) as { accepted: boolean; duplicate: boolean };
+  assert.equal(body2.accepted, true);
+  assert.equal(body2.duplicate, false);
+  assert.equal(handled, 1);
+  assert.equal((await backing.listPositions()).length, 1);
+
+  // 3. Simulated concurrent duplicate race inside commitEvent -> 200 duplicate:true, onEvent skipped
+  const evRace = buildMockEvent("spx_spread_entry", now, "race");
+  const rawRace = new TextEncoder().encode(JSON.stringify(evRace));
+  const sigRace = await signEvent(evRace.event_id, now, rawRace, secret);
+  forceRaceDuplicate = true;
+  const resp3 = await handleRequest(
+    new Request("https://receiver.example/events", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...sigRace },
+      body: rawRace,
+    }),
+    { ALPHAALGO_SIGNING_SECRET: secret },
+    undefined,
+    {
+      store: flakyStore,
+      nowSec: () => now,
+      onEvent: async () => {
+        handled++;
+      },
+    },
+  );
+  assert.equal(resp3.status, 200);
+  const body3 = (await resp3.json()) as { accepted: boolean; duplicate: boolean };
+  assert.equal(body3.accepted, true);
+  assert.equal(body3.duplicate, true);
+  assert.equal(handled, 1);
+
+  // 4. Signed payload with malformed null leg must return 200 + occ_leg_mismatch (never 503 TypeError)
+  const badLegEv = buildMockEvent("spx_spread_entry", now, "nullleg") as unknown as Record<string, unknown>;
+  badLegEv.instrument = {
+    descriptor_version: 1,
+    kind: "vertical_credit_spread",
+    complete: true,
+    legs: [null],
+  };
+  const rawBadLeg = new TextEncoder().encode(JSON.stringify(badLegEv));
+  const sigBadLeg = await signEvent(String(badLegEv.event_id), now, rawBadLeg, secret);
+  const resp4 = await handleRequest(
+    new Request("https://receiver.example/events", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...sigBadLeg },
+      body: rawBadLeg,
+    }),
+    { ALPHAALGO_SIGNING_SECRET: secret },
+    undefined,
+    { store: backing, nowSec: () => now, onEvent: async () => {} },
+  );
+  assert.equal(resp4.status, 200);
+  const body4 = (await resp4.json()) as { accepted: boolean; warnings: string[] };
+  assert.equal(body4.accepted, true);
+  assert.ok(body4.warnings.includes("occ_leg_mismatch"));
 });

@@ -1,6 +1,9 @@
 /**
  * Durable storage abstraction for Cloudflare D1 (`D1FeedStore`)
  * plus an identical in-memory implementation (`MemoryFeedStore`) for zero-dependency tests.
+ *
+ * Uses atomic D1 `batch()` transactions so `receipts`, `paper_positions`, and
+ * `paper_events` never diverge on transient failures or concurrent retries.
  */
 import type {
   LedgerSummary,
@@ -8,21 +11,26 @@ import type {
   PaperPosition,
 } from "./types.ts";
 
-export type ReceiptInsertOutcome =
-  | { status: "inserted" }
+export interface ReceiptRecord {
+  eventId: string;
+  bodySha256: string;
+  receivedAt: number;
+  rawBody: string;
+}
+
+export type CommitEventOutcome =
+  | { status: "committed" }
   | { status: "duplicate" }
   | { status: "collision" };
 
 export interface FeedStore {
-  recordReceipt(
-    eventId: string,
-    bodySha256: string,
-    receivedAt: number,
-    rawBody: string,
-  ): Promise<ReceiptInsertOutcome>;
+  getReceiptSha256(eventId: string): Promise<string | null>;
   getPosition(tradeRef: string): Promise<PaperPosition | null>;
-  upsertPosition(position: PaperPosition): Promise<void>;
-  appendPaperEvent(audit: PaperEventAudit): Promise<void>;
+  commitEvent(
+    receipt: ReceiptRecord,
+    position: PaperPosition | null,
+    audit: PaperEventAudit,
+  ): Promise<CommitEventOutcome>;
   listPositions(): Promise<PaperPosition[]>;
   getSummary(): Promise<LedgerSummary>;
 }
@@ -93,6 +101,11 @@ function rowToPosition(row: PositionRow): PaperPosition {
   };
 }
 
+function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /unique constraint|constraint failed|SQLITE_CONSTRAINT/i.test(msg);
+}
+
 export class D1FeedStore implements FeedStore {
   private readonly db: D1Database;
 
@@ -100,32 +113,12 @@ export class D1FeedStore implements FeedStore {
     this.db = db;
   }
 
-  async recordReceipt(
-    eventId: string,
-    bodySha256: string,
-    receivedAt: number,
-    rawBody: string,
-  ): Promise<ReceiptInsertOutcome> {
-    const res = await this.db
-      .prepare(
-        "INSERT OR IGNORE INTO receipts (event_id, body_sha256, received_at, raw_body) VALUES (?, ?, ?, ?)",
-      )
-      .bind(eventId, bodySha256, receivedAt, rawBody)
-      .run();
-
-    if ((res.meta?.changes ?? 0) === 1) {
-      return { status: "inserted" };
-    }
-
+  async getReceiptSha256(eventId: string): Promise<string | null> {
     const existing = await this.db
       .prepare("SELECT body_sha256 FROM receipts WHERE event_id = ?")
       .bind(eventId)
       .first<{ body_sha256: string }>();
-
-    if (!existing || existing.body_sha256 !== bodySha256) {
-      return { status: "collision" };
-    }
-    return { status: "duplicate" };
+    return existing ? existing.body_sha256 : null;
   }
 
   async getPosition(tradeRef: string): Promise<PaperPosition | null> {
@@ -136,109 +129,145 @@ export class D1FeedStore implements FeedStore {
     return row ? rowToPosition(row) : null;
   }
 
-  async upsertPosition(p: PaperPosition): Promise<void> {
-    await this.db
-      .prepare(
-        `INSERT INTO paper_positions (
-          trade_ref, strategy_id, sub_strategy, ticker, contract, instrument_kind,
-          leg_count, instrument_complete, occ_legs_valid, status, last_revision,
-          last_event_kind, record_kind, position_scale_x, entry_quantity,
-          cumulative_exit_quantity, remaining_quantity, quantity_conserved,
-          entry_price, last_exit_price, cumulative_pnl_dollars, cumulative_return_pct,
-          requires_reconciliation, expired_at_receipt, delivery_latency_ms,
-          events_applied, warnings_json, legs_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(trade_ref) DO UPDATE SET
-          strategy_id=excluded.strategy_id,
-          sub_strategy=excluded.sub_strategy,
-          ticker=excluded.ticker,
-          contract=excluded.contract,
-          instrument_kind=excluded.instrument_kind,
-          leg_count=excluded.leg_count,
-          instrument_complete=excluded.instrument_complete,
-          occ_legs_valid=excluded.occ_legs_valid,
-          status=excluded.status,
-          last_revision=excluded.last_revision,
-          last_event_kind=excluded.last_event_kind,
-          record_kind=excluded.record_kind,
-          position_scale_x=excluded.position_scale_x,
-          entry_quantity=excluded.entry_quantity,
-          cumulative_exit_quantity=excluded.cumulative_exit_quantity,
-          remaining_quantity=excluded.remaining_quantity,
-          quantity_conserved=excluded.quantity_conserved,
-          entry_price=excluded.entry_price,
-          last_exit_price=excluded.last_exit_price,
-          cumulative_pnl_dollars=excluded.cumulative_pnl_dollars,
-          cumulative_return_pct=excluded.cumulative_return_pct,
-          requires_reconciliation=excluded.requires_reconciliation,
-          expired_at_receipt=excluded.expired_at_receipt,
-          delivery_latency_ms=excluded.delivery_latency_ms,
-          events_applied=excluded.events_applied,
-          warnings_json=excluded.warnings_json,
-          legs_json=excluded.legs_json,
-          updated_at=excluded.updated_at
-        WHERE excluded.last_revision > paper_positions.last_revision`,
-      )
-      .bind(
-        p.trade_ref,
-        p.strategy_id,
-        p.sub_strategy,
-        p.ticker,
-        p.contract,
-        p.instrument_kind,
-        p.leg_count,
-        p.instrument_complete ? 1 : 0,
-        p.occ_legs_valid ? 1 : 0,
-        p.status,
-        p.last_revision,
-        p.last_event_kind,
-        p.record_kind,
-        p.position_scale_x,
-        p.entry_quantity,
-        p.cumulative_exit_quantity,
-        p.remaining_quantity,
-        p.quantity_conserved ? 1 : 0,
-        p.entry_price,
-        p.last_exit_price,
-        p.cumulative_pnl_dollars,
-        p.cumulative_return_pct,
-        p.requires_reconciliation ? 1 : 0,
-        p.expired_at_receipt ? 1 : 0,
-        p.delivery_latency_ms,
-        p.events_applied,
-        JSON.stringify(p.warnings),
-        JSON.stringify(p.legs),
-        p.updated_at,
-      )
-      .run();
-  }
+  async commitEvent(
+    receipt: ReceiptRecord,
+    position: PaperPosition | null,
+    audit: PaperEventAudit,
+  ): Promise<CommitEventOutcome> {
+    const stmts: D1PreparedStatement[] = [
+      this.db
+        .prepare(
+          "INSERT INTO receipts (event_id, body_sha256, received_at, raw_body) VALUES (?, ?, ?, ?)",
+        )
+        .bind(
+          receipt.eventId,
+          receipt.bodySha256,
+          receipt.receivedAt,
+          receipt.rawBody,
+        ),
+    ];
 
-  async appendPaperEvent(audit: PaperEventAudit): Promise<void> {
-    await this.db
-      .prepare(
-        `INSERT INTO paper_events (
-          event_id, trade_ref, trade_revision, event_kind, record_kind,
-          action, status, note, warnings_json, received_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        audit.event_id,
-        audit.trade_ref,
-        audit.trade_revision,
-        audit.event_kind,
-        audit.record_kind,
-        audit.action,
-        audit.status,
-        audit.note,
-        JSON.stringify(audit.warnings),
-        audit.received_at,
-      )
-      .run();
+    if (position !== null) {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO paper_positions (
+              trade_ref, strategy_id, sub_strategy, ticker, contract, instrument_kind,
+              leg_count, instrument_complete, occ_legs_valid, status, last_revision,
+              last_event_kind, record_kind, position_scale_x, entry_quantity,
+              cumulative_exit_quantity, remaining_quantity, quantity_conserved,
+              entry_price, last_exit_price, cumulative_pnl_dollars, cumulative_return_pct,
+              requires_reconciliation, expired_at_receipt, delivery_latency_ms,
+              events_applied, warnings_json, legs_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(trade_ref) DO UPDATE SET
+              strategy_id=excluded.strategy_id,
+              sub_strategy=excluded.sub_strategy,
+              ticker=excluded.ticker,
+              contract=excluded.contract,
+              instrument_kind=excluded.instrument_kind,
+              leg_count=excluded.leg_count,
+              instrument_complete=excluded.instrument_complete,
+              occ_legs_valid=excluded.occ_legs_valid,
+              status=excluded.status,
+              last_revision=excluded.last_revision,
+              last_event_kind=excluded.last_event_kind,
+              record_kind=excluded.record_kind,
+              position_scale_x=excluded.position_scale_x,
+              entry_quantity=excluded.entry_quantity,
+              cumulative_exit_quantity=excluded.cumulative_exit_quantity,
+              remaining_quantity=excluded.remaining_quantity,
+              quantity_conserved=excluded.quantity_conserved,
+              entry_price=excluded.entry_price,
+              last_exit_price=excluded.last_exit_price,
+              cumulative_pnl_dollars=excluded.cumulative_pnl_dollars,
+              cumulative_return_pct=excluded.cumulative_return_pct,
+              requires_reconciliation=excluded.requires_reconciliation,
+              expired_at_receipt=excluded.expired_at_receipt,
+              delivery_latency_ms=excluded.delivery_latency_ms,
+              events_applied=excluded.events_applied,
+              warnings_json=excluded.warnings_json,
+              legs_json=excluded.legs_json,
+              updated_at=excluded.updated_at
+            WHERE excluded.last_revision > paper_positions.last_revision`,
+          )
+          .bind(
+            position.trade_ref,
+            position.strategy_id,
+            position.sub_strategy,
+            position.ticker,
+            position.contract,
+            position.instrument_kind,
+            position.leg_count,
+            position.instrument_complete ? 1 : 0,
+            position.occ_legs_valid ? 1 : 0,
+            position.status,
+            position.last_revision,
+            position.last_event_kind,
+            position.record_kind,
+            position.position_scale_x,
+            position.entry_quantity,
+            position.cumulative_exit_quantity,
+            position.remaining_quantity,
+            position.quantity_conserved ? 1 : 0,
+            position.entry_price,
+            position.last_exit_price,
+            position.cumulative_pnl_dollars,
+            position.cumulative_return_pct,
+            position.requires_reconciliation ? 1 : 0,
+            position.expired_at_receipt ? 1 : 0,
+            position.delivery_latency_ms,
+            position.events_applied,
+            JSON.stringify(position.warnings),
+            JSON.stringify(position.legs),
+            position.updated_at,
+          ),
+      );
+    }
+
+    stmts.push(
+      this.db
+        .prepare(
+          `INSERT INTO paper_events (
+            event_id, trade_ref, trade_revision, event_kind, record_kind,
+            action, status, note, warnings_json, received_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          audit.event_id,
+          audit.trade_ref,
+          audit.trade_revision,
+          audit.event_kind,
+          audit.record_kind,
+          audit.action,
+          audit.status,
+          audit.note,
+          JSON.stringify(audit.warnings),
+          audit.received_at,
+        ),
+    );
+
+    try {
+      await this.db.batch(stmts);
+      return { status: "committed" };
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        const priorSha = await this.getReceiptSha256(receipt.eventId);
+        if (priorSha !== null) {
+          return priorSha === receipt.bodySha256
+            ? { status: "duplicate" }
+            : { status: "collision" };
+        }
+      }
+      throw err;
+    }
   }
 
   async listPositions(): Promise<PaperPosition[]> {
     const res = await this.db
-      .prepare("SELECT * FROM paper_positions ORDER BY updated_at DESC, trade_ref ASC")
+      .prepare(
+        "SELECT * FROM paper_positions ORDER BY updated_at DESC, trade_ref ASC",
+      )
       .all<PositionRow>();
     return (res.results ?? []).map(rowToPosition);
   }
@@ -262,6 +291,7 @@ function computeSummary(
   let incomplete = 0;
   let expired = 0;
   let occMismatch = 0;
+  let qtyMismatch = 0;
 
   for (const ev of events) {
     if (ev.action === "applied") {
@@ -271,6 +301,7 @@ function computeSummary(
       if (warnings.includes("incomplete_instrument")) incomplete++;
       if (warnings.includes("expired_entry")) expired++;
       if (warnings.includes("occ_leg_mismatch")) occMismatch++;
+      if (warnings.includes("quantity_conservation_mismatch")) qtyMismatch++;
     } else if (ev.action === "ignored_stale_revision") {
       stale++;
     }
@@ -287,31 +318,20 @@ function computeSummary(
     incomplete_instrument_events: incomplete,
     expired_entry_events: expired,
     occ_mismatch_events: occMismatch,
+    qty_mismatch_events: qtyMismatch,
   };
 }
 
 /**
- * In-memory implementation mirroring D1FeedStore semantics for unit tests.
+ * In-memory implementation mirroring D1FeedStore atomic semantics for unit tests.
  */
 export class MemoryFeedStore implements FeedStore {
-  readonly receipts = new Map<string, { bodySha256: string; receivedAt: number; rawBody: string }>();
+  readonly receipts = new Map<string, ReceiptRecord>();
   readonly positions = new Map<string, PaperPosition>();
   readonly events: PaperEventAudit[] = [];
 
-  async recordReceipt(
-    eventId: string,
-    bodySha256: string,
-    receivedAt: number,
-    rawBody: string,
-  ): Promise<ReceiptInsertOutcome> {
-    const prior = this.receipts.get(eventId);
-    if (!prior) {
-      this.receipts.set(eventId, { bodySha256, receivedAt, rawBody });
-      return { status: "inserted" };
-    }
-    return prior.bodySha256 === bodySha256
-      ? { status: "duplicate" }
-      : { status: "collision" };
+  async getReceiptSha256(eventId: string): Promise<string | null> {
+    return this.receipts.get(eventId)?.bodySha256 ?? null;
   }
 
   async getPosition(tradeRef: string): Promise<PaperPosition | null> {
@@ -319,16 +339,26 @@ export class MemoryFeedStore implements FeedStore {
     return pos ? structuredClone(pos) : null;
   }
 
-  async upsertPosition(position: PaperPosition): Promise<void> {
-    const prior = this.positions.get(position.trade_ref);
-    if (prior && position.last_revision <= prior.last_revision) {
-      return;
+  async commitEvent(
+    receipt: ReceiptRecord,
+    position: PaperPosition | null,
+    audit: PaperEventAudit,
+  ): Promise<CommitEventOutcome> {
+    const existing = this.receipts.get(receipt.eventId);
+    if (existing) {
+      return existing.bodySha256 === receipt.bodySha256
+        ? { status: "duplicate" }
+        : { status: "collision" };
     }
-    this.positions.set(position.trade_ref, structuredClone(position));
-  }
-
-  async appendPaperEvent(audit: PaperEventAudit): Promise<void> {
+    this.receipts.set(receipt.eventId, structuredClone(receipt));
+    if (position !== null) {
+      const prior = this.positions.get(position.trade_ref);
+      if (!prior || position.last_revision > prior.last_revision) {
+        this.positions.set(position.trade_ref, structuredClone(position));
+      }
+    }
     this.events.push(structuredClone(audit));
+    return { status: "committed" };
   }
 
   async listPositions(): Promise<PaperPosition[]> {

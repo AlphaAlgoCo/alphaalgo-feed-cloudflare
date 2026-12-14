@@ -9,6 +9,8 @@
  *   node scripts/send_mock_event.mjs --scenario full_demo --url http://127.0.0.1:8787/events
  */
 import crypto from "node:crypto";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 export const SINGLE_EVENT_KINDS = [
   "equity_entry",
@@ -694,7 +696,13 @@ export function buildScenario(name, now, tag = String(Math.trunc(now))) {
 
 function signNode(eventId, tsSec, rawBytes, secret, keyId = "v1") {
   const firstSecret = secret.split(",")[0].trim();
-  const keyBytes = Buffer.from(firstSecret.replace(/^whsec_/, ""), "base64");
+  if (!firstSecret.startsWith("whsec_")) {
+    throw new Error('ALPHAALGO_SIGNING_SECRET must start with "whsec_"');
+  }
+  const keyBytes = Buffer.from(firstSecret.slice(6), "base64");
+  if (keyBytes.byteLength < 32) {
+    throw new Error("ALPHAALGO_SIGNING_SECRET must decode to at least 32 bytes");
+  }
   const signedPayload = Buffer.concat([
     Buffer.from(`${eventId}.${tsSec}.`, "ascii"),
     rawBytes,
@@ -709,8 +717,30 @@ function signNode(eventId, tsSec, rawBytes, secret, keyId = "v1") {
   };
 }
 
+function printUsage() {
+  console.log(
+    [
+      "Usage: node scripts/send_mock_event.mjs [options]",
+      "",
+      "Options:",
+      "  --url <url>          Target /events URL (default: http://127.0.0.1:8787/events)",
+      `  --kind <kind>        Single event kind (${SINGLE_EVENT_KINDS.join(", ")})`,
+      `  --scenario <name>    Multi-step scenario (${SCENARIO_NAMES.join(", ")})`,
+      "  --tag <string>       Custom tag suffix for trade_ref / source_event_id",
+      "  --delay-ms <ms>      Pause between scenario steps (default: 150)",
+      "  -h, --help           Show this help message",
+      "",
+      'Requires env: ALPHAALGO_SIGNING_SECRET="whsec_..."',
+    ].join("\n"),
+  );
+}
+
 async function main() {
   const args = process.argv.slice(2);
+  if (args.includes("--help") || args.includes("-h")) {
+    printUsage();
+    return;
+  }
   const getArg = (flag, fallback) => {
     const idx = args.indexOf(flag);
     return idx >= 0 && args[idx + 1] ? args[idx + 1] : fallback;
@@ -719,6 +749,10 @@ async function main() {
   const kind = getArg("--kind", "equity_entry");
   const scenario = getArg("--scenario", "");
   const delayMs = Number(getArg("--delay-ms", "150"));
+  if (!Number.isFinite(delayMs) || delayMs < 0) {
+    console.error("--delay-ms must be a non-negative finite number");
+    process.exit(2);
+  }
   const secret = (process.env.ALPHAALGO_SIGNING_SECRET || "").trim();
   if (!secret) {
     console.error('Set ALPHAALGO_SIGNING_SECRET="whsec_..." before running send_mock_event.mjs');
@@ -752,7 +786,10 @@ async function main() {
   if (failures > 0) process.exit(1);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+) {
   main().catch((err) => {
     console.error(err);
     process.exit(1);

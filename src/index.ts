@@ -3,14 +3,15 @@
  *
  * Routes:
  *   GET  /healthz — Readiness check (`execution: "disabled"`)
- *   POST /events  — Signed webhook ingestion, D1 deduplication, Paper Ledger update
+ *   POST /events  — Signed webhook ingestion, atomic D1 deduplication + Paper Ledger update
  *   GET  /ledger  — Optional read-only Paper Ledger snapshot (requires LEDGER_READ_TOKEN)
  *
  * Strictly read-only telemetry — never connects to any brokerage or places orders.
  */
 import { onVerifiedEvent } from "./handler.ts";
-import { applyEventToPaperLedger } from "./paper_ledger.ts";
+import { evaluateEventForPaperLedger } from "./paper_ledger.ts";
 import {
+  FeedConfigError,
   FeedSecurityError,
   MAX_BODY_BYTES,
   sha256Hex,
@@ -29,6 +30,8 @@ export interface WorkerRuntimeOptions {
     env: Env,
   ) => Promise<void>;
 }
+
+const CONTENT_LENGTH_RE = /^[0-9]{1,10}$/;
 
 function jsonResponse(status: number, body: Record<string, unknown>): Response {
   return new Response(JSON.stringify(body), {
@@ -55,6 +58,53 @@ function isValidEventEnvelope(
     return false;
   }
   return true;
+}
+
+async function readBoundedBody(
+  request: Request,
+  maxBytes: number,
+): Promise<Uint8Array | null> {
+  const clHeader = request.headers.get("content-length");
+  if (clHeader !== null) {
+    const trimmed = clHeader.trim();
+    if (!CONTENT_LENGTH_RE.test(trimmed)) {
+      return null;
+    }
+    const declared = Number.parseInt(trimmed, 10);
+    if (declared <= 0 || declared > maxBytes) {
+      return null;
+    }
+  }
+
+  if (!request.body) {
+    return null;
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (total === 0) return null;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 export async function handleRequest(
@@ -122,9 +172,8 @@ export async function handleRequest(
     return jsonResponse(400, { error: "invalid_content_type" });
   }
 
-  const rawBuf = await request.arrayBuffer();
-  const rawBytes = new Uint8Array(rawBuf);
-  if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_BODY_BYTES) {
+  const rawBytes = await readBoundedBody(request, MAX_BODY_BYTES);
+  if (!rawBytes) {
     return jsonResponse(400, { error: "invalid_body_size" });
   }
 
@@ -145,6 +194,9 @@ export async function handleRequest(
     );
     verifiedEventId = verified.eventId;
   } catch (err) {
+    if (err instanceof FeedConfigError) {
+      return jsonResponse(503, { error: "signing_secret_invalid" });
+    }
     const code =
       err instanceof FeedSecurityError ? err.code : "signature_rejected";
     return jsonResponse(401, { error: "signature_rejected", reason: code });
@@ -167,22 +219,18 @@ export async function handleRequest(
   }
 
   const bodySha256 = await sha256Hex(rawBytes);
-  let receiptOutcome;
+
+  // Fast-path dedup check before computing state transition.
+  let existingSha: string | null;
   try {
-    receiptOutcome = await store.recordReceipt(
-      verifiedEventId,
-      bodySha256,
-      nowSec,
-      rawText,
-    );
+    existingSha = await store.getReceiptSha256(verifiedEventId);
   } catch {
     return jsonResponse(503, { error: "receiver_unavailable" });
   }
-
-  if (receiptOutcome.status === "collision") {
-    return jsonResponse(409, { error: "event_id_collision" });
-  }
-  if (receiptOutcome.status === "duplicate") {
+  if (existingSha !== null) {
+    if (existingSha !== bodySha256) {
+      return jsonResponse(409, { error: "event_id_collision" });
+    }
     return jsonResponse(200, {
       accepted: true,
       duplicate: true,
@@ -190,9 +238,34 @@ export async function handleRequest(
     });
   }
 
+  // Compute Paper Ledger transition and commit receipt + position + audit atomically.
   let ledgerResult: LedgerApplyResult;
   try {
-    ledgerResult = await applyEventToPaperLedger(store, parsed, nowSec);
+    const tradeRef =
+      typeof parsed.trade_ref === "string" ? parsed.trade_ref.trim() : "";
+    const prior = tradeRef ? await store.getPosition(tradeRef) : null;
+    const plan = evaluateEventForPaperLedger(prior, parsed, nowSec);
+    const commitOutcome = await store.commitEvent(
+      {
+        eventId: verifiedEventId,
+        bodySha256,
+        receivedAt: nowSec,
+        rawBody: rawText,
+      },
+      plan.nextPosition,
+      plan.audit,
+    );
+    if (commitOutcome.status === "collision") {
+      return jsonResponse(409, { error: "event_id_collision" });
+    }
+    if (commitOutcome.status === "duplicate") {
+      return jsonResponse(200, {
+        accepted: true,
+        duplicate: true,
+        execution: "disabled",
+      });
+    }
+    ledgerResult = plan.result;
   } catch {
     return jsonResponse(503, { error: "receiver_unavailable" });
   }

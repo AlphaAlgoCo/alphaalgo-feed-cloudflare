@@ -1,7 +1,8 @@
 /**
  * Built-in Paper / Dry-Run State Machine & Lifecycle Validator for Schema v3.
  *
- * Enforces:
+ * Pure transition planner (`evaluateEventForPaperLedger`) + convenience helper
+ * (`applyEventToPaperLedger`), enforcing:
  *   1. `trade_ref` lifecycle state machine (`entry -> entry_update -> partial_exit -> exit`)
  *   2. Monotonic `trade_revision` guard (late / out-of-order HTTP retries ignored)
  *   3. 30-second `expires_at` freshness validation on opening entries
@@ -11,10 +12,11 @@
  * Strictly read-only telemetry — never connects to any brokerage or places orders.
  */
 import { validateInstrumentLegs } from "./occ.ts";
-import type { FeedStore } from "./store.ts";
+import type { FeedStore, ReceiptRecord } from "./store.ts";
 import type {
   FeedEventV3,
   LedgerApplyResult,
+  PaperEventAudit,
   PaperPosition,
   PositionStatus,
 } from "./types.ts";
@@ -29,12 +31,16 @@ function nonNegInt(value: unknown): number | null {
     : null;
 }
 
+function hasExplicitValue(value: unknown): boolean {
+  return value !== undefined && value !== null;
+}
+
 export function describeContract(event: FeedEventV3): string {
   if (typeof event.option_symbol === "string" && event.option_symbol.length > 0) {
     return event.option_symbol;
   }
   const inst = event.instrument;
-  if (inst && typeof inst === "object") {
+  if (inst && typeof inst === "object" && !Array.isArray(inst)) {
     const legCount = Array.isArray(inst.legs) ? inst.legs.length : 0;
     const label = inst.structure || inst.kind || "combo";
     return legCount > 0 ? `${label}(${legCount}-leg)` : label;
@@ -78,11 +84,21 @@ export function formatEventSummary(event: FeedEventV3): string {
   return parts.join(" | ");
 }
 
-export async function applyEventToPaperLedger(
-  store: FeedStore,
+export interface PlannedLedgerTransition {
+  result: LedgerApplyResult;
+  nextPosition: PaperPosition | null;
+  audit: PaperEventAudit;
+}
+
+/**
+ * Pure, side-effect-free state transition evaluator so callers can persist
+ * receipt + position + audit atomically in a single database transaction.
+ */
+export function evaluateEventForPaperLedger(
+  prior: PaperPosition | null,
   event: FeedEventV3,
   receivedAtSec: number,
-): Promise<LedgerApplyResult> {
+): PlannedLedgerTransition {
   const tradeRef =
     typeof event.trade_ref === "string" ? event.trade_ref.trim() : "";
   const revision = nonNegInt(event.trade_revision);
@@ -90,7 +106,7 @@ export async function applyEventToPaperLedger(
   const recordKind = String(event.record_kind || "fill");
 
   if (!tradeRef || revision === null) {
-    const invalidRes: LedgerApplyResult = {
+    const result: LedgerApplyResult = {
       action: "ignored_invalid",
       trade_ref: tradeRef || "-",
       revision: -1,
@@ -106,19 +122,22 @@ export async function applyEventToPaperLedger(
       note: "missing trade_ref or non-negative integer trade_revision",
       position: null,
     };
-    await store.appendPaperEvent({
-      event_id: String(event.event_id || "-"),
-      trade_ref: invalidRes.trade_ref,
-      trade_revision: -1,
-      event_kind: eventKind,
-      record_kind: recordKind,
-      action: invalidRes.action,
-      status: null,
-      note: invalidRes.note,
-      warnings: invalidRes.warnings,
-      received_at: receivedAtSec,
-    });
-    return invalidRes;
+    return {
+      result,
+      nextPosition: null,
+      audit: {
+        event_id: String(event.event_id || "-"),
+        trade_ref: result.trade_ref,
+        trade_revision: -1,
+        event_kind: eventKind,
+        record_kind: recordKind,
+        action: result.action,
+        status: null,
+        note: result.note,
+        warnings: result.warnings,
+        received_at: receivedAtSec,
+      },
+    };
   }
 
   if (
@@ -126,7 +145,7 @@ export async function applyEventToPaperLedger(
     eventKind === "test" ||
     event.test_event === true
   ) {
-    const testRes: LedgerApplyResult = {
+    const result: LedgerApplyResult = {
       action: "ignored_test_event",
       trade_ref: tradeRef,
       revision,
@@ -142,19 +161,22 @@ export async function applyEventToPaperLedger(
       note: "connectivity test event (not a trade)",
       position: null,
     };
-    await store.appendPaperEvent({
-      event_id: event.event_id,
-      trade_ref: tradeRef,
-      trade_revision: revision,
-      event_kind: eventKind,
-      record_kind: recordKind,
-      action: testRes.action,
-      status: null,
-      note: testRes.note,
-      warnings: [],
-      received_at: receivedAtSec,
-    });
-    return testRes;
+    return {
+      result,
+      nextPosition: null,
+      audit: {
+        event_id: event.event_id,
+        trade_ref: tradeRef,
+        trade_revision: revision,
+        event_kind: eventKind,
+        record_kind: recordKind,
+        action: result.action,
+        status: null,
+        note: result.note,
+        warnings: [],
+        received_at: receivedAtSec,
+      },
+    };
   }
 
   const warnings: string[] = [];
@@ -194,10 +216,10 @@ export async function applyEventToPaperLedger(
   }
 
   // Enforce monotonic trade_revision per trade_ref.
-  const prior = await store.getPosition(tradeRef);
   if (prior && revision <= prior.last_revision) {
     const staleNote = `rev ${revision} <= applied rev ${prior.last_revision}`;
-    const staleRes: LedgerApplyResult = {
+    const staleWarnings = [...warnings, "stale_revision_ignored"];
+    const result: LedgerApplyResult = {
       action: "ignored_stale_revision",
       trade_ref: tradeRef,
       revision,
@@ -209,37 +231,43 @@ export async function applyEventToPaperLedger(
       remaining_ttl_sec: remainingTtlSec,
       delivery_latency_ms: deliveryLatencyMs,
       quantity_conserved: true,
-      warnings: [...warnings, "stale_revision_ignored"],
+      warnings: staleWarnings,
       note: staleNote,
       position: prior,
     };
-    await store.appendPaperEvent({
-      event_id: event.event_id,
-      trade_ref: tradeRef,
-      trade_revision: revision,
-      event_kind: eventKind,
-      record_kind: recordKind,
-      action: staleRes.action,
-      status: prior.status,
-      note: staleNote,
-      warnings: staleRes.warnings,
-      received_at: receivedAtSec,
-    });
-    return staleRes;
+    return {
+      result,
+      nextPosition: null,
+      audit: {
+        event_id: event.event_id,
+        trade_ref: tradeRef,
+        trade_revision: revision,
+        event_kind: eventKind,
+        record_kind: recordKind,
+        action: result.action,
+        status: prior.status,
+        note: staleNote,
+        warnings: staleWarnings,
+        received_at: receivedAtSec,
+      },
+    };
   }
 
   const rawEntryQty = nonNegInt(event.entry_quantity);
   const rawCumExit = nonNegInt(event.cumulative_exit_quantity);
   const rawRemaining = nonNegInt(event.remaining_quantity);
 
+  const invalidExplicitQty =
+    (hasExplicitValue(event.entry_quantity) && rawEntryQty === null) ||
+    (hasExplicitValue(event.cumulative_exit_quantity) && rawCumExit === null) ||
+    (hasExplicitValue(event.remaining_quantity) && rawRemaining === null);
+
   const entryQty = rawEntryQty ?? prior?.entry_quantity ?? 0;
   const cumExit = rawCumExit ?? prior?.cumulative_exit_quantity ?? 0;
   const remaining = rawRemaining ?? Math.max(0, entryQty - cumExit);
 
   const quantityConserved =
-    rawEntryQty !== null && rawCumExit !== null && rawRemaining !== null
-      ? rawRemaining + rawCumExit === rawEntryQty
-      : remaining + cumExit === entryQty;
+    !invalidExplicitQty && remaining + cumExit === entryQty;
   if (!quantityConserved) {
     warnings.push("quantity_conservation_mismatch");
   }
@@ -292,27 +320,12 @@ export async function applyEventToPaperLedger(
     updated_at: receivedAtSec,
   };
 
-  await store.upsertPosition(position);
-
   const note =
     occReport.errors.length > 0
       ? `applied with OCC validation issues: ${occReport.errors.join(", ")}`
       : `${eventKind} applied (rev ${revision}, status ${status})`;
 
-  await store.appendPaperEvent({
-    event_id: event.event_id,
-    trade_ref: tradeRef,
-    trade_revision: revision,
-    event_kind: eventKind,
-    record_kind: recordKind,
-    action: "applied",
-    status,
-    note,
-    warnings,
-    received_at: receivedAtSec,
-  });
-
-  return {
+  const result: LedgerApplyResult = {
     action: "applied",
     trade_ref: tradeRef,
     revision,
@@ -328,4 +341,43 @@ export async function applyEventToPaperLedger(
     note,
     position,
   };
+
+  return {
+    result,
+    nextPosition: position,
+    audit: {
+      event_id: event.event_id,
+      trade_ref: tradeRef,
+      trade_revision: revision,
+      event_kind: eventKind,
+      record_kind: recordKind,
+      action: "applied",
+      status,
+      note,
+      warnings,
+      received_at: receivedAtSec,
+    },
+  };
+}
+
+/**
+ * Convenience helper for direct unit tests or standalone replay scripts.
+ */
+export async function applyEventToPaperLedger(
+  store: FeedStore,
+  event: FeedEventV3,
+  receivedAtSec: number,
+): Promise<LedgerApplyResult> {
+  const tradeRef =
+    typeof event.trade_ref === "string" ? event.trade_ref.trim() : "";
+  const prior = tradeRef ? await store.getPosition(tradeRef) : null;
+  const plan = evaluateEventForPaperLedger(prior, event, receivedAtSec);
+  const receipt: ReceiptRecord = {
+    eventId: String(event.event_id || `direct-${receivedAtSec}`),
+    bodySha256: "direct",
+    receivedAt: receivedAtSec,
+    rawBody: JSON.stringify(event),
+  };
+  await store.commitEvent(receipt, plan.nextPosition, plan.audit);
+  return plan.result;
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  FeedConfigError,
   FeedSecurityError,
   generateSigningSecret,
   parseSigningSecrets,
@@ -53,12 +54,63 @@ test("rejects tampered bytes, wrong secret, stale timestamp, and short secrets",
       err instanceof FeedSecurityError && err.code === "invalid_signature",
   );
 
-  // Too-short secret (< 32 bytes)
+  // Too-short secret (< 32 bytes) -> FeedConfigError (receiver misconfig, not client auth)
   assert.throws(
     () => parseSigningSecrets("whsec_c2hvcnQ="),
     (err: unknown) =>
-      err instanceof FeedSecurityError &&
+      err instanceof FeedConfigError &&
       err.code === "signing_secret_too_short",
+  );
+
+  // Missing whsec_ prefix
+  assert.throws(
+    () => parseSigningSecrets(secret.slice(6)),
+    (err: unknown) =>
+      err instanceof FeedConfigError && err.code === "missing_whsec_prefix",
+  );
+
+  // Empty comma-separated entry
+  assert.throws(
+    () => parseSigningSecrets(`${secret}, , ${secret}`),
+    (err: unknown) =>
+      err instanceof FeedConfigError &&
+      err.code === "empty_signing_secret_entry",
+  );
+
+  // Too many signing keys (> 16)
+  const seventeen = Array.from({ length: 17 }, () => secret).join(",");
+  assert.throws(
+    () => parseSigningSecrets(seventeen),
+    (err: unknown) =>
+      err instanceof FeedConfigError && err.code === "too_many_signing_keys",
+  );
+
+  // Oversized Webhook-Signature header (> 2048 chars)
+  const hugeSigHdrs = new Headers(hdrs);
+  hugeSigHdrs.set("Webhook-Signature", `v1,${"A".repeat(2050)}`);
+  await assert.rejects(
+    () => verifyWebhookRequest(raw, hugeSigHdrs, secret, now),
+    (err: unknown) =>
+      err instanceof FeedSecurityError && err.code === "invalid_signature",
+  );
+
+  // Non-ASCII Webhook-Signature header
+  const nonAsciiHdrs = new Headers(hdrs);
+  nonAsciiHdrs.set("Webhook-Signature", "v1,abc\u00e9def");
+  await assert.rejects(
+    () => verifyWebhookRequest(raw, nonAsciiHdrs, secret, now),
+    (err: unknown) =>
+      err instanceof FeedSecurityError && err.code === "invalid_signature",
+  );
+
+  // Oversized Webhook-Id (> 256 chars)
+  const longIdHdrs = new Headers(hdrs);
+  longIdHdrs.set("Webhook-Id", "a".repeat(257));
+  await assert.rejects(
+    () => verifyWebhookRequest(raw, longIdHdrs, secret, now),
+    (err: unknown) =>
+      err instanceof FeedSecurityError &&
+      err.code === "missing_or_invalid_webhook_id",
   );
 });
 

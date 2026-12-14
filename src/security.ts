@@ -5,7 +5,9 @@
 
 export const MAX_REPLAY_WINDOW_SEC = 300;
 export const MIN_SECRET_BYTES = 32;
+export const MAX_SIGNING_KEYS = 16;
 export const MAX_BODY_BYTES = 65536;
+export const MAX_SIGNATURE_HEADER_LEN = 2048;
 
 export class FeedSecurityError extends Error {
   readonly code: string;
@@ -17,18 +19,34 @@ export class FeedSecurityError extends Error {
   }
 }
 
-const ASCII_INT_RE = /^[0-9]{1,16}$/;
-const WEBHOOK_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+export class FeedConfigError extends Error {
+  readonly code: string;
 
-function decodeBase64(b64: string): Uint8Array {
+  constructor(code: string, message?: string) {
+    super(message ?? code);
+    this.name = "FeedConfigError";
+    this.code = code;
+  }
+}
+
+const ASCII_INT_RE = /^[0-9]{1,16}$/;
+const ASCII_PRINTABLE_RE = /^[\x20-\x7E]+$/;
+const WEBHOOK_ID_RE = /^[A-Za-z0-9._:-]{1,256}$/;
+
+function decodeBase64(b64: string, onInvalid: (code: string) => Error): Uint8Array {
   const cleaned = b64.trim();
   if (!cleaned || cleaned.length % 4 === 1) {
-    throw new FeedSecurityError("invalid_base64");
+    throw onInvalid("invalid_base64");
   }
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
-    throw new FeedSecurityError("invalid_base64");
+    throw onInvalid("invalid_base64");
   }
-  const binary = atob(cleaned);
+  let binary: string;
+  try {
+    binary = atob(cleaned);
+  } catch {
+    throw onInvalid("invalid_base64");
+  }
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     out[i] = binary.charCodeAt(i);
@@ -46,23 +64,30 @@ export function encodeBase64(bytes: Uint8Array): string {
 
 /**
  * Parse one or comma-separated `whsec_<base64>` secrets for zero-downtime key rotation.
+ * Throws `FeedConfigError` when receiver configuration is invalid.
  */
 export function parseSigningSecrets(raw: string): Uint8Array[] {
   if (typeof raw !== "string" || !raw.trim()) {
-    throw new FeedSecurityError("missing_signing_secret");
+    throw new FeedConfigError("missing_signing_secret");
   }
-  const parts = raw
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  if (parts.length === 0) {
-    throw new FeedSecurityError("missing_signing_secret");
+  const rawParts = raw.split(",");
+  if (rawParts.length > MAX_SIGNING_KEYS) {
+    throw new FeedConfigError("too_many_signing_keys");
   }
-  return parts.map((secret) => {
-    const stripped = secret.startsWith("whsec_") ? secret.slice(6) : secret;
-    const keyBytes = decodeBase64(stripped);
+  return rawParts.map((part) => {
+    const secret = part.trim();
+    if (!secret) {
+      throw new FeedConfigError("empty_signing_secret_entry");
+    }
+    if (!secret.startsWith("whsec_")) {
+      throw new FeedConfigError("missing_whsec_prefix");
+    }
+    const keyBytes = decodeBase64(
+      secret.slice(6),
+      (code) => new FeedConfigError(code),
+    );
     if (keyBytes.byteLength < MIN_SECRET_BYTES) {
-      throw new FeedSecurityError("signing_secret_too_short");
+      throw new FeedConfigError("signing_secret_too_short");
     }
     return keyBytes;
   });
@@ -113,6 +138,9 @@ export async function verifyWebhookRequest(
   rawSecrets: string,
   nowSec = Date.now() / 1000,
 ): Promise<{ eventId: string; timestampSec: number }> {
+  // Validate receiver secret configuration first so misconfig surfaces as 503.
+  const secretKeyList = parseSigningSecrets(rawSecrets);
+
   const webhookId = (headers.get("webhook-id") ?? "").trim();
   const tsRaw = (headers.get("webhook-timestamp") ?? "").trim();
   const sigHeader = (headers.get("webhook-signature") ?? "").trim();
@@ -130,15 +158,22 @@ export async function verifyWebhookRequest(
   ) {
     throw new FeedSecurityError("stale_timestamp");
   }
-  if (!sigHeader) {
-    throw new FeedSecurityError("missing_signature");
+  if (
+    !sigHeader ||
+    sigHeader.length > MAX_SIGNATURE_HEADER_LEN ||
+    !ASCII_PRINTABLE_RE.test(sigHeader)
+  ) {
+    throw new FeedSecurityError("invalid_signature");
   }
 
   const candidateSigs: Uint8Array[] = [];
-  for (const token of sigHeader.split(/\s+/)) {
-    if (!token.startsWith("v1,")) continue;
+  for (const token of sigHeader.split(" ")) {
+    if (!token || !token.startsWith("v1,")) continue;
     try {
-      const sigBytes = decodeBase64(token.slice(3));
+      const sigBytes = decodeBase64(
+        token.slice(3),
+        (code) => new FeedSecurityError(code),
+      );
       if (sigBytes.byteLength === 32) {
         candidateSigs.push(sigBytes);
       }
@@ -150,7 +185,6 @@ export async function verifyWebhookRequest(
     throw new FeedSecurityError("invalid_signature_format");
   }
 
-  const secretKeyList = parseSigningSecrets(rawSecrets);
   const signedPayload = buildSignedPayload(webhookId, tsRaw, rawBody);
 
   for (const keyBytes of secretKeyList) {
