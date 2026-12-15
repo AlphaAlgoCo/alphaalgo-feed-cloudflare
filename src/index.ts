@@ -144,7 +144,8 @@ export async function handleRequest(
       health_url: healthUrl,
       next_steps: [
         "1. In AlphaAlgo Whop -> AlphaAlgo Developer Feed -> Add a receiver, paste webhook_url (must end with /events) and copy the one-time whsec_... signing secret.",
-        "2. In Cloudflare Dashboard -> Workers & Pages -> Settings -> Variables and Secrets -> + Add -> Type: Secret -> Variable name: ALPHAALGO_SIGNING_SECRET -> Value: whsec_... -> Deploy/Save.",
+        "2. In Cloudflare Dashboard -> Workers & Pages -> Settings -> Variables and Secrets, click the pencil (Edit) icon on ALPHAALGO_SIGNING_SECRET (or + Add if absent), set Type to Secret (recommended), paste whsec_... as Value, and click Deploy.",
+        "3. View received events in D1 (alphaalgo-feed-db -> Explore Data -> receipts / paper_events) or Worker Observability -> Logs.",
       ],
     });
   }

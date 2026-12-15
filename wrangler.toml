@@ -4,6 +4,9 @@ compatibility_date = "2025-05-01"
 workers_dev = true
 preview_urls = false
 
+[observability]
+enabled = true
+
 # Free-tier Cloudflare D1 database for durable event_id deduplication
 # and the built-in Paper / Dry-Run Lifecycle State Machine.
 # Tables auto-initialize on first request — no manual D1 Console SQL required.

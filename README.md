@@ -68,11 +68,14 @@ AGENTS.md          <-- AI coding assistant guide (Cursor, Claude Code, Codex, An
    - Optional quick check: open `https://<worker>.<subdomain>.workers.dev/healthz` in your browser and confirm `"storage": "d1"`.
    - **No manual database setup needed:** the D1 tables (`receipts`, `paper_positions`, `paper_events`) initialize automatically on the first request.
 3. **Register the URL in AlphaAlgo Whop:** Open **AlphaAlgo Developer Feed** in Whop → **Add a receiver** → paste `https://<worker>.<subdomain>.workers.dev/events` → save and copy the **one-time signing secret** (`whsec_...`).
-4. **Add the Secret in Cloudflare Dashboard:** Open **Workers & Pages → `alphaalgo-feed-receiver` → Settings → Variables and Secrets → + Add**:
-   - **Type:** `Secret` *(not Plaintext)*
-   - **Variable name:** `ALPHAALGO_SIGNING_SECRET`
-   - **Value:** paste your `whsec_...` secret (no quotes or spaces) → click **Deploy / Save**.
+4. **Set the Secret in Cloudflare Dashboard:** Open **Workers & Pages → `alphaalgo-feed-receiver` → Settings → Variables and Secrets**, click the **pencil (Edit) icon** next to `ALPHAALGO_SIGNING_SECRET` *(or **+ Add** if it is not listed yet)*:
+   - **Type:** `Secret` *(recommended so the value stays hidden in the UI; `Text` also works)*
+   - **Name:** `ALPHAALGO_SIGNING_SECRET`
+   - **Value:** paste your `whsec_...` secret (no quotes or spaces) → click **Deploy**.
    - *(Optional)* Add `LEDGER_READ_TOKEN` (any strong random token to enable `GET /ledger`), `DISCORD_WEBHOOK_URL`, or `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` the same way.
+5. **Inspect received events (including test events):**
+   - **D1 Database (permanent records):** **Storage & databases → D1 SQLite Database → `alphaalgo-feed-db` → Explore Data** (`receipts` for raw JSON payloads, `paper_events` for audit rows including `test` events, `paper_positions` for live fills).
+   - **Worker Logs:** **Workers & Pages → `alphaalgo-feed-receiver` → Observability → Logs** (enabled out of the box via `[observability]`).
 
 ---
 
