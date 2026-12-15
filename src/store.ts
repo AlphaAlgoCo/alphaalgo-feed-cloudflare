@@ -106,6 +106,68 @@ function isUniqueConstraintError(err: unknown): boolean {
   return /unique constraint|constraint failed|SQLITE_CONSTRAINT/i.test(msg);
 }
 
+/**
+ * Idempotent DDL statements matching `migrations/0001_init.sql`.
+ * Auto-applied once per Worker isolate / D1 binding so one-click "Deploy to Cloudflare"
+ * deployments work immediately without requiring manual D1 Console SQL or CLI migrations.
+ */
+export const D1_SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS receipts (
+  event_id TEXT PRIMARY KEY,
+  body_sha256 TEXT NOT NULL,
+  received_at REAL NOT NULL,
+  raw_body TEXT NOT NULL
+)`,
+  `CREATE TABLE IF NOT EXISTS paper_positions (
+  trade_ref TEXT PRIMARY KEY,
+  strategy_id TEXT NOT NULL,
+  sub_strategy TEXT,
+  ticker TEXT NOT NULL,
+  contract TEXT NOT NULL,
+  instrument_kind TEXT NOT NULL,
+  leg_count INTEGER NOT NULL,
+  instrument_complete INTEGER NOT NULL,
+  occ_legs_valid INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  last_revision INTEGER NOT NULL,
+  last_event_kind TEXT NOT NULL,
+  record_kind TEXT NOT NULL,
+  position_scale_x REAL,
+  entry_quantity INTEGER NOT NULL,
+  cumulative_exit_quantity INTEGER NOT NULL,
+  remaining_quantity INTEGER NOT NULL,
+  quantity_conserved INTEGER NOT NULL,
+  entry_price REAL,
+  last_exit_price REAL,
+  cumulative_pnl_dollars REAL,
+  cumulative_return_pct REAL,
+  requires_reconciliation INTEGER NOT NULL,
+  expired_at_receipt INTEGER NOT NULL,
+  delivery_latency_ms REAL,
+  events_applied INTEGER NOT NULL,
+  warnings_json TEXT NOT NULL,
+  legs_json TEXT NOT NULL,
+  updated_at REAL NOT NULL
+)`,
+  `CREATE TABLE IF NOT EXISTS paper_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL,
+  trade_ref TEXT NOT NULL,
+  trade_revision INTEGER NOT NULL,
+  event_kind TEXT NOT NULL,
+  record_kind TEXT NOT NULL,
+  action TEXT NOT NULL,
+  status TEXT,
+  note TEXT NOT NULL,
+  warnings_json TEXT NOT NULL,
+  received_at REAL NOT NULL
+)`,
+  `CREATE INDEX IF NOT EXISTS idx_paper_events_trade_ref
+  ON paper_events (trade_ref, trade_revision)`,
+];
+
+const initializedDbs = new WeakMap<D1Database, Promise<void>>();
+
 export class D1FeedStore implements FeedStore {
   private readonly db: D1Database;
 
@@ -113,7 +175,28 @@ export class D1FeedStore implements FeedStore {
     this.db = db;
   }
 
+  /**
+   * Ensures `receipts`, `paper_positions`, and `paper_events` exist on the bound D1
+   * database. Cached per `D1Database` binding instance in this isolate; transient
+   * failures clear the cache entry so the next request retries cleanly.
+   */
+  ensureSchema(): Promise<void> {
+    let ready = initializedDbs.get(this.db);
+    if (!ready) {
+      ready = this.db
+        .batch(D1_SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)))
+        .then(() => undefined)
+        .catch((err) => {
+          initializedDbs.delete(this.db);
+          throw err;
+        });
+      initializedDbs.set(this.db, ready);
+    }
+    return ready;
+  }
+
   async getReceiptSha256(eventId: string): Promise<string | null> {
+    await this.ensureSchema();
     const existing = await this.db
       .prepare("SELECT body_sha256 FROM receipts WHERE event_id = ?")
       .bind(eventId)
@@ -122,6 +205,7 @@ export class D1FeedStore implements FeedStore {
   }
 
   async getPosition(tradeRef: string): Promise<PaperPosition | null> {
+    await this.ensureSchema();
     const row = await this.db
       .prepare("SELECT * FROM paper_positions WHERE trade_ref = ?")
       .bind(tradeRef)
@@ -134,6 +218,7 @@ export class D1FeedStore implements FeedStore {
     position: PaperPosition | null,
     audit: PaperEventAudit,
   ): Promise<CommitEventOutcome> {
+    await this.ensureSchema();
     const stmts: D1PreparedStatement[] = [
       this.db
         .prepare(
@@ -264,6 +349,7 @@ export class D1FeedStore implements FeedStore {
   }
 
   async listPositions(): Promise<PaperPosition[]> {
+    await this.ensureSchema();
     const res = await this.db
       .prepare(
         "SELECT * FROM paper_positions ORDER BY updated_at DESC, trade_ref ASC",
@@ -273,6 +359,7 @@ export class D1FeedStore implements FeedStore {
   }
 
   async getSummary(): Promise<LedgerSummary> {
+    await this.ensureSchema();
     const positions = await this.listPositions();
     const eventsRes = await this.db
       .prepare("SELECT action, record_kind, warnings_json FROM paper_events")

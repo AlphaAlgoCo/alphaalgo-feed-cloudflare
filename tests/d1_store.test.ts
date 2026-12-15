@@ -15,12 +15,17 @@ import type { FeedEventV3 } from "../src/types.ts";
  * (DatabaseSync) so `D1FeedStore` SQL queries and `migrations/0001_init.sql`
  * are tested against real SQLite transactional semantics without wrangler.
  */
-function createSqliteD1Adapter(sqlMigration: string): {
+function createSqliteD1Adapter(sqlMigration = ""): {
   db: D1Database;
+  sqlite: DatabaseSync;
+  batchCount: () => number;
   close: () => void;
 } {
   const sqlite = new DatabaseSync(":memory:");
-  sqlite.exec(sqlMigration);
+  if (sqlMigration.trim()) {
+    sqlite.exec(sqlMigration);
+  }
+  let batches = 0;
 
   type BoundStmt = {
     sql: string;
@@ -69,6 +74,7 @@ function createSqliteD1Adapter(sqlMigration: string): {
       return makePrepared(sql);
     },
     async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      batches++;
       sqlite.exec("BEGIN IMMEDIATE");
       try {
         const out: D1Result<T>[] = [];
@@ -97,7 +103,7 @@ function createSqliteD1Adapter(sqlMigration: string): {
     },
   } as unknown as D1Database;
 
-  return { db, close: () => sqlite.close() };
+  return { db, sqlite, batchCount: () => batches, close: () => sqlite.close() };
 }
 
 test("D1FeedStore executes 0001_init.sql atomically with dedupe, collision, monotonic revision, and summary", async () => {
@@ -222,5 +228,90 @@ test("D1FeedStore executes 0001_init.sql atomically with dedupe, collision, mono
     assert.equal(summary.qty_mismatch_events, 1);
   } finally {
     close();
+  }
+});
+
+test("D1FeedStore auto-bootstraps schema on an empty D1 database, matches 0001_init.sql, caches once, and recovers from transient bootstrap failure", async () => {
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
+  const migrationSql = fs.readFileSync(
+    path.resolve(thisDir, "../migrations/0001_init.sql"),
+    "utf8",
+  );
+  const migrated = createSqliteD1Adapter(migrationSql);
+  const empty = createSqliteD1Adapter();
+
+  try {
+    // 1. Fresh unmigrated D1 database auto-initializes on first access
+    const storeA = new D1FeedStore(empty.db);
+    assert.equal(await storeA.getReceiptSha256("evt_missing"), null);
+    assert.equal(empty.batchCount(), 1, "DDL bootstrap should run exactly once");
+
+    // 2. Subsequent D1FeedStore instances on the same env.DB binding reuse cache
+    const storeB = new D1FeedStore(empty.db);
+    assert.deepEqual(await storeB.listPositions(), []);
+    assert.equal(
+      empty.batchCount(),
+      1,
+      "Schema bootstrap must be memoized per D1Database binding across requests",
+    );
+
+    // 3. Full write + read works seamlessly without manual migration
+    const now = 1_795_000_000;
+    const ev = buildMockEvent("equity_entry", now, "auto") as FeedEventV3;
+    const plan = evaluateEventForPaperLedger(null, ev, now);
+    const outcome = await storeB.commitEvent(
+      {
+        eventId: ev.event_id,
+        bodySha256: "sha-auto",
+        receivedAt: now,
+        rawBody: JSON.stringify(ev),
+      },
+      plan.nextPosition,
+      plan.audit,
+    );
+    assert.deepEqual(outcome, { status: "committed" });
+    const summary = await new D1FeedStore(empty.db).getSummary();
+    assert.equal(summary.total_positions, 1);
+    assert.equal(summary.applied_events, 1);
+
+    // 4. Schema parity between auto-bootstrap DDL and migrations/0001_init.sql
+    const readSchema = (sq: DatabaseSync) =>
+      (
+        sq
+          .prepare(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+          )
+          .all() as Array<{ type: string; name: string; tbl_name: string; sql: string }>
+      ).map((r) => ({
+        ...r,
+        sql: r.sql.replace(/\s+/g, " ").trim(),
+      }));
+    assert.deepEqual(readSchema(empty.sqlite), readSchema(migrated.sqlite));
+
+    // 5. Transient failure during bootstrap clears the cache so the next request retries
+    const flaky = createSqliteD1Adapter();
+    try {
+      let shouldFail = true;
+      const realBatch = flaky.db.batch.bind(flaky.db);
+      flaky.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+        if (shouldFail) {
+          shouldFail = false;
+          throw new Error("transient D1 timeout");
+        }
+        return realBatch<T>(stmts);
+      }) as D1Database["batch"];
+
+      const flakyStore = new D1FeedStore(flaky.db);
+      await assert.rejects(
+        () => flakyStore.getReceiptSha256("evt_retry"),
+        /transient D1 timeout/,
+      );
+      assert.equal(await flakyStore.getReceiptSha256("evt_retry"), null);
+    } finally {
+      flaky.close();
+    }
+  } finally {
+    empty.close();
+    migrated.close();
   }
 });

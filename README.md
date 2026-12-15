@@ -58,7 +58,27 @@ AGENTS.md          <-- AI coding assistant guide (Cursor, Claude Code, Codex, An
 
 ## Quickstart (2 Minutes)
 
-### 1. Clone, install dev tooling & run tests locally (no subscription required)
+### Option A — One-Click Deploy to Cloudflare (Browser Only, Recommended)
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/AlphaAlgoCo/alphaalgo-feed-cloudflare)
+
+1. **Click "Deploy to Cloudflare"** above and sign into your **Cloudflare** and **GitHub (or GitLab)** accounts when prompted.
+   - *Note:* Cloudflare's Deploy button automatically copies this repo into your own GitHub/GitLab account for Workers Builds CI/CD. You do **not** need to fork or clone manually first—just authorize **Cloudflare Workers and Pages** if prompted (if the wizard stalls at GitHub authorization, check **GitHub Settings → Applications → Installed GitHub Apps → Cloudflare Workers and Pages** or retry in an incognito window after signing into Cloudflare and GitHub).
+2. **Copy your Webhook URL:** Once the build shows `Success! Build completed.`, find your Worker URL in the deploy log (`https://<worker>.<subdomain>.workers.dev`). Your webhook endpoint is **`https://<worker>.<subdomain>.workers.dev/events`**.
+   - Optional quick check: open `https://<worker>.<subdomain>.workers.dev/healthz` in your browser and confirm `"storage": "d1"`.
+   - **No manual database setup needed:** the D1 tables (`receipts`, `paper_positions`, `paper_events`) initialize automatically on the first request.
+3. **Register the URL in AlphaAlgo Whop:** Open **AlphaAlgo Developer Feed** in Whop → **Add a receiver** → paste `https://<worker>.<subdomain>.workers.dev/events` → save and copy the **one-time signing secret** (`whsec_...`).
+4. **Add the Secret in Cloudflare Dashboard:** Open **Workers & Pages → `alphaalgo-feed-receiver` → Settings → Variables and Secrets → + Add**:
+   - **Type:** `Secret` *(not Plaintext)*
+   - **Variable name:** `ALPHAALGO_SIGNING_SECRET`
+   - **Value:** paste your `whsec_...` secret (no quotes or spaces) → click **Deploy / Save**.
+   - *(Optional)* Add `LEDGER_READ_TOKEN` (any strong random token to enable `GET /ledger`), `DISCORD_WEBHOOK_URL`, or `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` the same way.
+
+---
+
+### Option B — Local CLI Deploy (No GitHub Account Needed)
+
+#### 1. Download/clone, install dev tooling & run tests locally (no subscription required)
 
 ```bash
 git clone https://github.com/AlphaAlgoCo/alphaalgo-feed-cloudflare.git
@@ -67,27 +87,26 @@ npm install
 npm run check   # runs `tsc --noEmit` + full unit & lifecycle test suite
 ```
 
-### 2. Provision free Cloudflare D1 & deploy
+#### 2. Provision free Cloudflare D1 & deploy
 
 ```bash
 # 1. Create a free D1 database and paste the returned `database_id` into wrangler.toml
 npx wrangler d1 create alphaalgo-feed-db
 
-# 2. Apply the SQL schema remotely (and locally for `wrangler dev`)
+# 2. Optional: explicitly apply SQL migrations (tables also auto-initialize on first request)
 npm run db:migrate:remote
-npm run db:migrate:local
 
-# 3. Set your one-time signing secret from the AlphaAlgo Whop Developer Feed portal
+# 3. Deploy to get your public HTTPS endpoint: https://<worker>.<subdomain>.workers.dev/events
+npm run deploy
+
+# 4. Register https://<worker>.<subdomain>.workers.dev/events in AlphaAlgo Whop, then save the one-time secret:
 npx wrangler secret put ALPHAALGO_SIGNING_SECRET
 
 # Optional: enable read-only `GET /ledger` endpoint (protected by Bearer token)
 npx wrangler secret put LEDGER_READ_TOKEN
-
-# 4. Deploy to get your public HTTPS endpoint: https://<worker>.<subdomain>.workers.dev/events
-npm run deploy
 ```
 
-### 3. Verify locally with the full 6-structure lifecycle replay
+### Verify locally with the full 6-structure lifecycle replay
 
 Terminal 1 — create `.dev.vars` with a local test key and start Wrangler:
 
