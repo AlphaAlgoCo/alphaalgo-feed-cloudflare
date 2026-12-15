@@ -117,6 +117,26 @@ export async function handleRequest(
   const method = request.method.toUpperCase();
   const nowSec = options.nowSec ? options.nowSec() : Date.now() / 1000;
 
+  if (url.pathname === "/" && method === "GET") {
+    const webhookUrl = `${url.origin}/events`;
+    const healthUrl = `${url.origin}/healthz`;
+    return jsonResponse(200, {
+      service: "alphaalgo-feed-cloudflare",
+      schema_version: 3,
+      execution: "disabled",
+      storage: options.store ? "custom" : env.DB ? "d1" : "unconfigured",
+      signing_secret_configured: Boolean(
+        (env.ALPHAALGO_SIGNING_SECRET ?? "").trim(),
+      ),
+      webhook_url: webhookUrl,
+      health_url: healthUrl,
+      next_steps: [
+        "1. In AlphaAlgo Whop -> AlphaAlgo Developer Feed -> Add a receiver, paste webhook_url (must end with /events) and copy the one-time whsec_... signing secret.",
+        "2. In Cloudflare Dashboard -> Workers & Pages -> Settings -> Variables and Secrets -> + Add -> Type: Secret -> Variable name: ALPHAALGO_SIGNING_SECRET -> Value: whsec_... -> Deploy/Save.",
+      ],
+    });
+  }
+
   if (url.pathname === "/healthz" && method === "GET") {
     return jsonResponse(200, {
       service: "alphaalgo-feed-cloudflare",

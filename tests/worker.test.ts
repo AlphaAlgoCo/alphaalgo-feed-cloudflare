@@ -3,6 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  extractDeployedUrl,
+  formatPostDeployBanner,
+} from "../scripts/deploy.mjs";
 import { buildMockEvent, buildScenario } from "../scripts/send_mock_event.mjs";
 import {
   isValidDiscordWebhookUrl,
@@ -385,4 +389,79 @@ test("Worker atomic commitEvent prevents receipt poisoning on transient D1 failu
   const body4 = (await resp4.json()) as { accepted: boolean; warnings: string[] };
   assert.equal(body4.accepted, true);
   assert.ok(body4.warnings.includes("occ_leg_mismatch"));
+});
+
+test("GET / returns exact webhook_url (/events) and secret setup guidance without leaking secrets", async () => {
+  const store = new MemoryFeedStore();
+  const unconfigured = await handleRequest(
+    new Request("https://alphaalgo-feed-receiver.demo.workers.dev/"),
+    { ALPHAALGO_SIGNING_SECRET: "" },
+    undefined,
+    { store },
+  );
+  assert.equal(unconfigured.status, 200);
+  const body1 = (await unconfigured.json()) as {
+    webhook_url: string;
+    health_url: string;
+    signing_secret_configured: boolean;
+    next_steps: string[];
+  };
+  assert.equal(
+    body1.webhook_url,
+    "https://alphaalgo-feed-receiver.demo.workers.dev/events",
+  );
+  assert.equal(
+    body1.health_url,
+    "https://alphaalgo-feed-receiver.demo.workers.dev/healthz",
+  );
+  assert.equal(body1.signing_secret_configured, false);
+  assert.ok(
+    body1.next_steps.some((s) => s.includes("ALPHAALGO_SIGNING_SECRET")),
+  );
+
+  const secret = generateSigningSecret();
+  const configured = await handleRequest(
+    new Request("https://alphaalgo-feed-receiver.demo.workers.dev/"),
+    { ALPHAALGO_SIGNING_SECRET: secret },
+    undefined,
+    { store },
+  );
+  assert.equal(configured.status, 200);
+  const rawText = await configured.text();
+  assert.equal(rawText.includes(secret), false, "GET / must never leak signing secret");
+  assert.equal(
+    (JSON.parse(rawText) as { signing_secret_configured: boolean })
+      .signing_secret_configured,
+    true,
+  );
+});
+
+test("deploy script extracts workers.dev URL and prints /events + secret instructions", () => {
+  const sampleWranglerOutput = [
+    "Uploaded alphaalgo-feed-receiver (4.42 sec)",
+    "Deployed alphaalgo-feed-receiver triggers (1.53 sec)",
+    "  \x1b[36mhttps://alphaalgo-feed-receiver.xuzh-fdu-815.workers.dev\x1b[0m",
+    "Current Version ID: 6e0e6c05-803f-4e42-8ebd-d6a7e37828b2",
+    "Learn more at https://github.com/cloudflare/workers-sdk/tree/main/packages/wrangler/telemetry",
+  ].join("\n");
+
+  const extracted = extractDeployedUrl(sampleWranglerOutput);
+  assert.equal(
+    extracted,
+    "https://alphaalgo-feed-receiver.xuzh-fdu-815.workers.dev",
+  );
+  const banner = formatPostDeployBanner(extracted);
+  assert.ok(
+    banner.includes(
+      "https://alphaalgo-feed-receiver.xuzh-fdu-815.workers.dev/events",
+    ),
+  );
+  assert.ok(banner.includes("ALPHAALGO_SIGNING_SECRET"));
+  assert.ok(banner.includes("Variables and Secrets"));
+  assert.ok(banner.includes("whsec_..."));
+
+  // Fallback when no URL is present (e.g. --dry-run)
+  assert.equal(extractDeployedUrl("--dry-run: exiting now."), null);
+  const fallbackBanner = formatPostDeployBanner(null);
+  assert.ok(fallbackBanner.includes("/events"));
 });

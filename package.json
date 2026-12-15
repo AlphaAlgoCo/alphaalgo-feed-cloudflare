@@ -6,7 +6,7 @@
   "description": "Serverless TypeScript Cloudflare Workers receiver + Paper/Dry-Run State Machine for the AlphaAlgo Signed Developer Webhook Feed (schema v3). Research & telemetry only.",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "deploy": "node scripts/deploy.mjs",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "typecheck": "tsc --noEmit",
