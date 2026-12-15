@@ -9,44 +9,66 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g;
+const ANSI_CSI_RE = /\x1B\[[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_OSC_RE = /\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g;
+const WORKERS_DEV_RE =
+  /https:\/\/[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.workers\.dev\b/;
+const MAX_CAPTURED_CHARS = 65536;
 
 export function stripAnsi(text) {
-  return text.replace(ANSI_RE, "");
+  return text.replace(ANSI_OSC_RE, "").replace(ANSI_CSI_RE, "");
+}
+
+function isIgnoredDocUrl(url) {
+  return /^https:\/\/(github\.com|developers\.cloudflare\.com)\b/i.test(url);
 }
 
 /**
  * Extract the deployed Worker base URL from Wrangler deploy output.
- * Prefers `https://*.workers.dev` and falls back to the URL printed under
- * `Deployed <worker> triggers`.
+ * Parses the `Deployed <worker> triggers` section first so ephemeral preview
+ * URLs or warning messages printed earlier are never misidentified as the
+ * production webhook endpoint.
  */
 export function extractDeployedUrl(rawOutput) {
   const clean = stripAnsi(rawOutput);
-  const workersDevMatch = clean.match(
-    /https:\/\/[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.workers\.dev\b/,
-  );
-  if (workersDevMatch) {
-    return workersDevMatch[0].replace(/\/+$/, "");
-  }
-
   const lines = clean.split(/\r?\n/);
+
+  // 1. Prefer URLs inside the `Deployed <worker> triggers` block
   for (let i = 0; i < lines.length; i++) {
     if (/Deployed\s+\S+\s+triggers/i.test(lines[i] ?? "")) {
-      for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
-        const m = (lines[j] ?? "").match(/https:\/\/[^\s"'<>]+/);
+      const triggerUrls = [];
+      for (let j = i + 1; j < Math.min(lines.length, i + 12); j++) {
+        const line = (lines[j] ?? "").trim();
+        if (
+          !line ||
+          /^Current Version ID:/i.test(line) ||
+          /^Version Preview URL:/i.test(line)
+        ) {
+          break;
+        }
+        const m = line.match(/https:\/\/[^\s"'<>]+/);
         if (m) {
           const candidate = m[0].replace(/\/+$/, "");
-          if (
-            !/^https:\/\/(github\.com|developers\.cloudflare\.com)\b/i.test(
-              candidate,
-            )
-          ) {
-            return candidate;
+          if (!isIgnoredDocUrl(candidate)) {
+            triggerUrls.push(candidate);
           }
         }
       }
+      const workersDev = triggerUrls.find((u) => WORKERS_DEV_RE.test(u));
+      if (workersDev) return workersDev;
+      if (triggerUrls[0]) return triggerUrls[0];
     }
   }
+
+  // 2. Fallback: find a non-preview `*.workers.dev` URL anywhere in output
+  for (const line of lines) {
+    if (/preview\s*url/i.test(line)) continue;
+    const m = line.match(WORKERS_DEV_RE);
+    if (m) {
+      return m[0].replace(/\/+$/, "");
+    }
+  }
+
   return null;
 }
 
@@ -97,31 +119,38 @@ function resolveWranglerBin() {
     "../node_modules/wrangler/bin/wrangler.js",
   );
   if (fs.existsSync(localBin)) {
-    return { cmd: process.execPath, prefixArgs: [localBin] };
+    return { cmd: process.execPath, prefixArgs: [localBin], shell: false };
   }
   return {
     cmd: process.platform === "win32" ? "npx.cmd" : "npx",
     prefixArgs: ["wrangler"],
+    shell: process.platform === "win32",
   };
+}
+
+function appendCapped(buffer, text) {
+  const next = buffer + text;
+  return next.length > MAX_CAPTURED_CHARS
+    ? next.slice(-MAX_CAPTURED_CHARS)
+    : next;
 }
 
 function main() {
   const extraArgs = process.argv.slice(2);
-  const { cmd, prefixArgs } = resolveWranglerBin();
+  const { cmd, prefixArgs, shell } = resolveWranglerBin();
   const child = spawn(cmd, [...prefixArgs, "deploy", ...extraArgs], {
     stdio: ["inherit", "pipe", "pipe"],
     env: process.env,
+    shell,
   });
 
   let captured = "";
   child.stdout.on("data", (chunk) => {
-    const text = chunk.toString("utf8");
-    captured += text;
+    captured = appendCapped(captured, chunk.toString("utf8"));
     process.stdout.write(chunk);
   });
   child.stderr.on("data", (chunk) => {
-    const text = chunk.toString("utf8");
-    captured += text;
+    captured = appendCapped(captured, chunk.toString("utf8"));
     process.stderr.write(chunk);
   });
 

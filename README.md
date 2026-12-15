@@ -37,7 +37,7 @@ Get a production-ready public HTTPS (port 443) `/events` endpoint in under 2 min
 ```text
 src/
   handler.ts       <-- START HERE: edit `onVerifiedEvent(event, ledgerResult, env)`
-  index.ts         <-- Worker routes (`GET /healthz`, `POST /events`, `GET /ledger`)
+  index.ts         <-- Worker routes (`GET /`, `GET /healthz`, `POST /events`, `GET /ledger`)
   security.ts      <-- Web Crypto Standard Webhooks v1 HMAC-SHA256 & ±300s anti-replay
   occ.ts           <-- Strict 21-char OCC parser & 6-structure multi-leg validator
   paper_ledger.ts  <-- Built-in Paper / Dry-Run State Machine & Lifecycle Validator

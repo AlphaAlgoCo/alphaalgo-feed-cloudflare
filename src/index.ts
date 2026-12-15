@@ -2,6 +2,7 @@
  * Cloudflare Worker entrypoint for AlphaAlgo Developer Feed (Schema v3).
  *
  * Routes:
+ *   GET  /        — Setup summary (`webhook_url`, `health_url`, secret config status)
  *   GET  /healthz — Readiness check (`execution: "disabled"`)
  *   POST /events  — Signed webhook ingestion, atomic D1 deduplication + Paper Ledger update
  *   GET  /ledger  — Optional read-only Paper Ledger snapshot (requires LEDGER_READ_TOKEN)
@@ -14,6 +15,7 @@ import {
   FeedConfigError,
   FeedSecurityError,
   MAX_BODY_BYTES,
+  parseSigningSecrets,
   sha256Hex,
   timingSafeTokenEqual,
   verifyWebhookRequest,
@@ -120,14 +122,24 @@ export async function handleRequest(
   if (url.pathname === "/" && method === "GET") {
     const webhookUrl = `${url.origin}/events`;
     const healthUrl = `${url.origin}/healthz`;
+    const rawSecret = (env.ALPHAALGO_SIGNING_SECRET ?? "").trim();
+    let signingSecretStatus: "unconfigured" | "invalid_format" | "valid" =
+      "unconfigured";
+    if (rawSecret) {
+      try {
+        parseSigningSecrets(rawSecret);
+        signingSecretStatus = "valid";
+      } catch {
+        signingSecretStatus = "invalid_format";
+      }
+    }
     return jsonResponse(200, {
       service: "alphaalgo-feed-cloudflare",
       schema_version: 3,
       execution: "disabled",
       storage: options.store ? "custom" : env.DB ? "d1" : "unconfigured",
-      signing_secret_configured: Boolean(
-        (env.ALPHAALGO_SIGNING_SECRET ?? "").trim(),
-      ),
+      signing_secret_configured: signingSecretStatus === "valid",
+      signing_secret_status: signingSecretStatus,
       webhook_url: webhookUrl,
       health_url: healthUrl,
       next_steps: [

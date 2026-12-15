@@ -43,7 +43,7 @@ export async function onVerifiedEvent(
 | `401 signature_rejected` (`stale_timestamp`) | Replay timestamp > ±300s | Expected anti-replay guard; ensure test scripts use current Unix epoch seconds |
 | `409 event_id_collision` | Same `event_id` sent with altered payload | Expected integrity guard; use unique `source_event_id` for distinct test events |
 | `404 ledger_endpoint_disabled` on `GET /ledger` | `LEDGER_READ_TOKEN` not configured | Expected fail-closed behavior; set `npx wrangler secret put LEDGER_READ_TOKEN` to enable |
-| `503 storage_unconfigured` | Missing D1 binding or unapplied migrations | Create D1 DB, set `database_id` in `wrangler.toml`, and run `npm run db:migrate:remote` |
+| `503 storage_unconfigured` | Missing D1 `DB` binding | Provision/bind a D1 database (`DB`) in `wrangler.toml` or Cloudflare Dashboard (tables auto-initialize on first request) |
 | `option_symbol` is `null` | Event is a 2-leg or 4-leg multi-leg structure | Always iterate `event.instrument.legs` |
 
 ## 4. Verification Before Finishing

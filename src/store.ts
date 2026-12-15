@@ -183,14 +183,17 @@ export class D1FeedStore implements FeedStore {
   ensureSchema(): Promise<void> {
     let ready = initializedDbs.get(this.db);
     if (!ready) {
-      ready = this.db
+      const pending = this.db
         .batch(D1_SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)))
         .then(() => undefined)
         .catch((err) => {
-          initializedDbs.delete(this.db);
+          if (initializedDbs.get(this.db) === pending) {
+            initializedDbs.delete(this.db);
+          }
           throw err;
         });
-      initializedDbs.set(this.db, ready);
+      ready = pending;
+      initializedDbs.set(this.db, pending);
     }
     return ready;
   }

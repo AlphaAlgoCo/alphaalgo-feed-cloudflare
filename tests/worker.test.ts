@@ -404,6 +404,7 @@ test("GET / returns exact webhook_url (/events) and secret setup guidance withou
     webhook_url: string;
     health_url: string;
     signing_secret_configured: boolean;
+    signing_secret_status: string;
     next_steps: string[];
   };
   assert.equal(
@@ -415,9 +416,28 @@ test("GET / returns exact webhook_url (/events) and secret setup guidance withou
     "https://alphaalgo-feed-receiver.demo.workers.dev/healthz",
   );
   assert.equal(body1.signing_secret_configured, false);
+  assert.equal(body1.signing_secret_status, "unconfigured");
   assert.ok(
     body1.next_steps.some((s) => s.includes("ALPHAALGO_SIGNING_SECRET")),
   );
+
+  // Invalid format (e.g. accidentally pasted with quotes) must NOT report configured=true
+  const quotedSecret = `"${generateSigningSecret()}"`;
+  const invalidFormat = await handleRequest(
+    new Request("https://alphaalgo-feed-receiver.demo.workers.dev/"),
+    { ALPHAALGO_SIGNING_SECRET: quotedSecret },
+    undefined,
+    { store },
+  );
+  assert.equal(invalidFormat.status, 200);
+  const invalidRaw = await invalidFormat.text();
+  assert.equal(invalidRaw.includes(quotedSecret), false);
+  const invalidBody = JSON.parse(invalidRaw) as {
+    signing_secret_configured: boolean;
+    signing_secret_status: string;
+  };
+  assert.equal(invalidBody.signing_secret_configured, false);
+  assert.equal(invalidBody.signing_secret_status, "invalid_format");
 
   const secret = generateSigningSecret();
   const configured = await handleRequest(
@@ -429,18 +449,20 @@ test("GET / returns exact webhook_url (/events) and secret setup guidance withou
   assert.equal(configured.status, 200);
   const rawText = await configured.text();
   assert.equal(rawText.includes(secret), false, "GET / must never leak signing secret");
-  assert.equal(
-    (JSON.parse(rawText) as { signing_secret_configured: boolean })
-      .signing_secret_configured,
-    true,
-  );
+  const validBody = JSON.parse(rawText) as {
+    signing_secret_configured: boolean;
+    signing_secret_status: string;
+  };
+  assert.equal(validBody.signing_secret_configured, true);
+  assert.equal(validBody.signing_secret_status, "valid");
 });
 
-test("deploy script extracts workers.dev URL and prints /events + secret instructions", () => {
+test("deploy script extracts production URL (ignoring preview URLs & OSC/CSI ANSI) and prints /events + secret instructions", () => {
   const sampleWranglerOutput = [
     "Uploaded alphaalgo-feed-receiver (4.42 sec)",
+    "Version Preview URL: https://6e0e6c05-alphaalgo-feed-receiver.xuzh-fdu-815.workers.dev",
     "Deployed alphaalgo-feed-receiver triggers (1.53 sec)",
-    "  \x1b[36mhttps://alphaalgo-feed-receiver.xuzh-fdu-815.workers.dev\x1b[0m",
+    "  \x1b]8;;https://alphaalgo-feed-receiver.xuzh-fdu-815.workers.dev\x07\x1b[36mhttps://alphaalgo-feed-receiver.xuzh-fdu-815.workers.dev\x1b[0m\x1b]8;;\x07",
     "Current Version ID: 6e0e6c05-803f-4e42-8ebd-d6a7e37828b2",
     "Learn more at https://github.com/cloudflare/workers-sdk/tree/main/packages/wrangler/telemetry",
   ].join("\n");
@@ -459,6 +481,22 @@ test("deploy script extracts workers.dev URL and prints /events + secret instruc
   assert.ok(banner.includes("ALPHAALGO_SIGNING_SECRET"));
   assert.ok(banner.includes("Variables and Secrets"));
   assert.ok(banner.includes("whsec_..."));
+
+  // Custom HTTPS trigger without workers.dev
+  const customTriggerOutput = [
+    "Deployed alphaalgo-feed-receiver triggers (1.10 sec)",
+    "  https://feed.example.com/",
+    "Current Version ID: 1234",
+  ].join("\n");
+  assert.equal(extractDeployedUrl(customTriggerOutput), "https://feed.example.com");
+
+  // Preview URL alone without triggers block must NOT be misidentified
+  assert.equal(
+    extractDeployedUrl(
+      "Version Preview URL: https://abc123-alphaalgo-feed-receiver.demo.workers.dev",
+    ),
+    null,
+  );
 
   // Fallback when no URL is present (e.g. --dry-run)
   assert.equal(extractDeployedUrl("--dry-run: exiting now."), null);
