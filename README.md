@@ -25,9 +25,9 @@ Get a production-ready public HTTPS (port 443) `/events` endpoint in under 2 min
 
 ## 60-Second Setup Walkthrough
 
-Watch the full end-to-end deployment from one-click Cloudflare Workers + D1 provisioning to live Whop webhook verification:
+Watch the full end-to-end deployment on **Cloudflare Workers + D1's Free Tier ($0/mo)** through live Whop webhook verification:
 
-https://github.com/user-attachments/assets/93ac2a05-afd2-4a72-9e30-d129af12809a
+https://github.com/user-attachments/assets/e0c761ba-8e9c-43f4-a1d9-54625845bdf9
 
 ---
 
